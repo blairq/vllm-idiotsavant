@@ -32,6 +32,36 @@
 //
 // Lo de adentro (direcciones, Q.K, pesos de 23 bits, tres planos, epilogo, H entera, 1/S,
 // bf16) es el de sk45, linea por linea; ver su cabecera.
+#ifndef CON_SIG
+#define CON_SIG 0
+#endif
+#if CON_SIG
+#include <cuda_bf16.h>
+#include <stdint.h>
+
+__device__ __forceinline__ float sk46_exp_det(float t) {
+    t = fminf(fmaxf(t, -80.f), 80.f);
+    const float kf = rintf(__fmul_rn(t, 1.4426950408889634f));
+    float r = __fmaf_rn(kf, -0.693145751953125f, t);
+    r = __fmaf_rn(kf, -1.428606765330187e-06f, r);
+    float p = 1.f / 5040.f;
+    p = __fmaf_rn(p, r, 1.f / 720.f);
+    p = __fmaf_rn(p, r, 1.f / 120.f);
+    p = __fmaf_rn(p, r, 1.f / 24.f);
+    p = __fmaf_rn(p, r, 1.f / 6.f);
+    p = __fmaf_rn(p, r, 0.5f);
+    p = __fmaf_rn(p, r, 1.f);
+    p = __fmaf_rn(p, r, 1.f);
+    return __fmul_rn(p, __int_as_float(((int)kf + 127) << 23));
+}
+
+__device__ __forceinline__ float sk46_rec_det(float d) {
+    float y = __int_as_float(0x7EF311C7 - __float_as_int(d));
+#pragma unroll
+    for (int i = 0; i < 3; ++i) y = __fmaf_rn(y, __fmaf_rn(-d, y, 1.f), y);
+    return y;
+}
+#endif
 #define QD 256
 #define G 8
 #define NIDX 2051
@@ -189,18 +219,32 @@ static __device__ __forceinline__ void sk46_copiar8(unsigned char* dst, const si
 }
 
 extern "C" __global__ void __launch_bounds__(128)
-sk46_qsa_partes(const signed char* Q,      // [T][8][256] int8, q rotada (de sk47)
+#if CON_SIG
+sk46_qsa_partes_sig(
+#else
+sk46_qsa_partes(
+#endif
+                const signed char* Q,      // [T][8][256] int8, q rotada (de sk47)
                 const int* mqb,            // [T][8] z -> exponente base 2 Q8, por 2^16
                 const signed char* pool,   // bloques de BLK bytes, alineado a 16
                 const int* idx,            // [T][2051] posiciones logicas; -1 = sin key
                 const int* t2r,            // [T] pedido de cada token
                 const int* bt,             // [NREQ][BTS] tabla de bloques
-                unsigned short* out,       // [T][8][256] bits bf16
+                unsigned short* out,       // [T][8][256] bits bf16 (sin uso si CON_SIG=1)
                 int* mx,                   // [T][P][16]: maximos de las 8 filas y XM
                 unsigned long long* acc,   // [T][8 * 256 + 8] int64, en cero entre tokens
                 unsigned* cont,            // [T] piezas terminadas, en cero entre tokens
                 int BS, int MBS, int BLK, int BTS, int NREQ, int NB,
-                int TP, int P, int fase)
+                int TP, int P, int fase
+#if CON_SIG
+                , const unsigned short* __restrict__ gate,      // [T][sg] bf16
+                const unsigned char* __restrict__ signos_bits,  // [256] bitmask 1b/signo
+                int8_t* __restrict__ q_out,                     // [T][2048] int8
+                float* __restrict__ esc_out,                    // [T] fp32
+                const float* __restrict__ gscale,               // [1] fp32
+                int sg
+#endif
+                )
 {
     extern __shared__ __align__(16) unsigned char sm[];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -468,6 +512,167 @@ sk46_qsa_partes(const signed char* Q,      // [T][8][256] int8, q rotada (de sk4
         __syncthreads();
     }
 
+#if CON_SIG
+    // Epilogo fusionado con SK-61bf (sigmoide + H2048 entera + cuantizacion int8):
+    // Reusa sm[0..8256] (so ya fue consumido al terminar el bucle rr=0..1).
+    unsigned short hx[2][8];
+    unsigned mg[2][8], ee[2][8];
+    unsigned em = 1u;
+    const unsigned signos = sk46_signos(lane);
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const int fila = 2 * warp + rr;
+        long long u[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) u[r] = so[fila * QD + 8 * lane + r];
+#pragma unroll
+        for (int h = 1; h < 8; h <<= 1)
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                if (!(i & h)) {
+                    const long long a = u[i], b = u[i + h];
+                    u[i] = a + b;
+                    u[i + h] = a - b;
+                }
+#pragma unroll
+        for (int s = 0; s < 5; ++s) {
+            const long long n = -static_cast<long long>((lane >> s) & 1);
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const long long o = __shfl_xor_sync(0xffffffffu, u[r], 1 << s);
+                u[r] = o + ((u[r] ^ n) - n);
+            }
+        }
+        const long long* ps = reinterpret_cast<const long long*>(sm + OFF_S + fila * 8);
+        const long long sx = max(ps[0] + ps[G] + ps[2 * G] + ps[3 * G], 1ll);
+        const int L = __clzll(sx);
+        const unsigned y = sk46_reciproco(static_cast<unsigned>(
+            (static_cast<unsigned long long>(sx) << L) >> 32));
+        const int e0 = xm + L - 80;
+        const uint4 ug = __ldg(reinterpret_cast<const uint4*>(
+            gate + static_cast<size_t>(tok) * (unsigned)sg + fila * QD + 8 * lane));
+        const unsigned short* hg = reinterpret_cast<const unsigned short*>(&ug);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const long long nr = -static_cast<long long>((signos >> r) & 1u);
+            const unsigned ba = sk46_bf16((u[r] ^ nr) - nr, y, e0);
+            const float af = __int_as_float((int)(ba << 16));
+            const float gf = __int_as_float((int)((unsigned)hg[r] << 16));
+            const float sv = sk46_rec_det(__fadd_rn(1.f, sk46_exp_det(-gf)));
+            const unsigned b = (unsigned)__bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(af, sv)));
+            hx[rr][r] = (unsigned short)b;
+            const unsigned e = min((b >> 7) & 255u, 254u);
+            mg[rr][r] = (((e + 255u) >> 8) << 7) | (b & 127u);
+            ee[rr][r] = max(e, 1u);
+            em = max(em, ee[rr][r]);
+        }
+    }
+    __syncthreads();  // todos terminaron de leer so/sm
+    int* su_sh = reinterpret_cast<int*>(sm);                    // [8][256] = 8192 B
+    unsigned* sem_sh = reinterpret_cast<unsigned*>(sm + 8192);  // [4]
+    unsigned* smx_sh = reinterpret_cast<unsigned*>(sm + 8208);  // [4]
+#pragma unroll
+    for (int m = 16; m; m >>= 1) em = max(em, __shfl_xor_sync(0xffffffffu, em, m));
+    if (lane == 0) sem_sh[warp] = em;
+    __syncthreads();
+    unsigned E = 64u;
+#pragma unroll
+    for (int w2 = 0; w2 < 4; ++w2) E = max(E, sem_sh[w2]);
+
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const int fila = 2 * warp + rr;
+        const unsigned sg_b = (unsigned)__ldg(signos_bits + fila * 32 + lane);
+        int v[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int s = (int)ee[rr][r] - (int)E + 11;
+            const unsigned izq = mg[rr][r] << max(s, 0);
+            const unsigned k = (unsigned)min(max(-s, 1), 16);
+            const unsigned der = (mg[rr][r] + (1u << (k - 1))) >> k;
+            const unsigned mag = s >= 0 ? izq : der;
+            const unsigned neg = (hx[rr][r] >> 15) ^ ((sg_b >> r) & 1u);
+            v[r] = (int)((mag ^ (0u - neg)) + neg);
+        }
+#pragma unroll
+        for (int h = 1; h < 8; h <<= 1)
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                if (!(i & h)) {
+                    const int a = v[i], b = v[i + h];
+                    v[i] = a + b;
+                    v[i + h] = a - b;
+                }
+#pragma unroll
+        for (int k = 0; k < 5; ++k) {
+            const int n = -(int)((lane >> k) & 1u);
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int o = __shfl_xor_sync(0xffffffffu, v[r], 1 << k);
+                v[r] = o + ((v[r] ^ n) - n);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) su_sh[fila * 256 + lane * 8 + r] = v[r];
+    }
+    __syncthreads();
+
+    int uh[2][8];
+    unsigned aabs[2][8];
+    unsigned mx_loc = 0u;
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const unsigned wp_eff = (unsigned)(2 * warp + rr);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) uh[rr][r] = 0;
+#pragma unroll
+        for (unsigned w2 = 0; w2 < 8; ++w2) {
+            const int n = -(int)(__popc(wp_eff & w2) & 1);
+#pragma unroll
+            for (int r = 0; r < 8; ++r)
+                uh[rr][r] += (su_sh[w2 * 256 + lane * 8 + r] ^ n) - n;
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int n = uh[rr][r] >> 31;
+            aabs[rr][r] = (unsigned)((uh[rr][r] ^ n) - n);
+            mx_loc = max(mx_loc, aabs[rr][r]);
+        }
+    }
+#pragma unroll
+    for (int m = 16; m; m >>= 1) mx_loc = max(mx_loc, __shfl_xor_sync(0xffffffffu, mx_loc, m));
+    if (lane == 0) smx_sh[warp] = mx_loc;
+    __syncthreads();
+    unsigned umax = 1u;
+#pragma unroll
+    for (int w2 = 0; w2 < 4; ++w2) umax = max(umax, smx_sh[w2]);
+
+#pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const int fila = 2 * warp + rr;
+        unsigned long long pk8 = 0ull;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            unsigned long long resto = 254ull * aabs[rr][r] + umax;
+            unsigned qq = 0u;
+#pragma unroll
+            for (int bit = 6; bit >= 0; --bit) {
+                const unsigned long long d = (unsigned long long)umax << (bit + 1);
+                const unsigned long long cabe = resto >= d;
+                resto -= d & (0ull - cabe);
+                qq |= (unsigned)cabe << bit;
+            }
+            const unsigned neg = (unsigned)uh[rr][r] >> 31;
+            pk8 |= (unsigned long long)(((qq ^ (0u - neg)) + neg) & 255u) << (8 * r);
+        }
+        *reinterpret_cast<unsigned long long*>(
+            q_out + static_cast<size_t>(tok) * 2048u + fila * QD + lane * 8) = pk8;
+    }
+    if (tid == 0) {
+        const float p = __int_as_float((int)(E - 18u) << 23);
+        esc_out[tok] = __fmul_rn(__fmul_rn(__fmul_rn((float)umax, 0x1.6ce3aep-13f), p), __ldg(gscale));
+    }
+#else
     const unsigned signos = sk46_signos(lane);
 #pragma unroll
     for (int rr = 0; rr < 2; ++rr) {
@@ -511,4 +716,5 @@ sk46_qsa_partes(const signed char* Q,      // [T][8][256] int8, q rotada (de sk4
         *reinterpret_cast<uint4*>(out + static_cast<long long>(fila0 + fila) * QD + 8 * lane) =
             make_uint4(pk[0], pk[1], pk[2], pk[3]);
     }
+#endif
 }

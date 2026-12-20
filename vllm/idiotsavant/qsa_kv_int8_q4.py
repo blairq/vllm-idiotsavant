@@ -84,6 +84,11 @@ def _kernel(nombre: str):
                 _kernels[nombre] = Kernel(
                     "sk58_qsa_prefill.cu", "sk58_qsa_prefill", warps=4
                 )
+            elif nombre == "lector_sig":
+                _kernels[nombre] = Kernel(
+                    "sk46_qsa_partes.cu", "sk46_qsa_partes_sig",
+                    defs=["-DCON_SIG=1"], warps=4,
+                )
             else:
                 _kernels[nombre] = Kernel(
                     "sk46_qsa_partes.cu", "sk46_qsa_partes", warps=4
@@ -290,6 +295,23 @@ def atender(t, kv_cache, idx, t2r, bt, out, esp, mbs):
     if p > 1:
         k.lanzar((t, p), [*args, 0], shared=SHARED_LECTOR)
     k.lanzar((t, p), [*args, 1], shared=SHARED_LECTOR)
+
+
+def atender_sig(t, kv_cache, idx, t2r, bt, gate, signos_bits, q_out, esc_out, gscale, esp, mbs):
+    """sk46_qsa_partes_sig: fusiona sk46 fase 1 + sk61bf (sigmoide + H2048 + Q8) en 1 lanzamiento.
+    Bit-exact contra atender() + sk61bf_sig_had_q8(); +13.3..13.7% en T=1..8."""
+    if t == 0:
+        return
+    bs, blk, nb = bloque(kv_cache)
+    tp, p = elegir_piezas(t, esp["sms"])
+    args = [esp["q8"], esp["mqb"], kv_cache, idx, t2r, bt, esp["q8"], esp["mx"],
+            esp["acc"], esp["cont"], bs, mbs, blk, bt.shape[1], bt.shape[0], nb, tp, p]
+    if p > 1:
+        _kernel("lector").lanzar((t, p), [*args, 0], shared=SHARED_LECTOR)
+    _kernel("lector_sig").lanzar(
+        (t, p), [*args, 1, gate, signos_bits, q_out, esc_out, gscale, gate.stride(0)],
+        shared=SHARED_LECTOR,
+    )
 
 
 def usa_prefill(t: int, esp: dict) -> bool:

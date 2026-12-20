@@ -370,6 +370,7 @@ def main():
         "| Ola 4 | `gdn_arbol` | `__ldg` en `v`/`a`/`b`/`cinta` + `sts.v4` shared | 115 | 18.80→18.86 µs (**-0.3%**, neutro) | SI | **REVERT** |",
         "| Fusión 1 | `sk43bfr_had_router` (`sk42bfr`+`sk43bfm`) | FWHT 2048 directo a `s_x` (0 `xr` en global) + `q`/`esc` en bloque `r` (`T<=6`) | 122 (0 spill, 46.9K) | `M=1..4`: **23.8→16.0 µs (+32.5%, -309 µs/paso)**; `M=6`: **+12.0%** | SI | **KEEP** |",
         "| Fusión 2 | `sk100_arbol_copia_cuenta` (`sk100`+1–2×`sk102_cuenta`) | Bloques `z==Z` acumulan `cnt_forma` (hilo 9) y `cnt_cal` (hilo 10) en paralelo | 40 (0 spill, 0B) | `2→1`: **25.8→18.2 µs (+29.5%)**; `3→1`: **39.7→18.1 µs (+54.3%)** | SI | **KEEP** |",
+        "| Fusión 3 | `sk46_qsa_partes_sig` (`sk46` fase 1 + `sk61bf`) | Epílogo último bloque de `sk46` hace sigmoide + H2048 + Q8 directo en `sm` | 144 (0 spill) | `T=1..8`: **48.4→41.8 µs (+13.3–13.7%, -67 µs/paso)** | SI | **KEEP** |",
         "",
         "## 4. Próxima cola (ordenada por retorno esperado)",
         "",
@@ -381,8 +382,9 @@ def main():
         "### Etapa de Fusión (ataca los 22/38 kernels `FUS < 15 µs`)",
         "1. ~~**MoE Router Q4 (`sk42bfr` + `sk43bfm`)**~~ → **HECHO (`sk43bfr_had_router.cu`, `T<=6`)**: **+32.5%** (`-309 µs/paso` × 40 capas), `bit-exact=True`.",
         "2. ~~**Árbol Q4 (`sk100` + 1–2× `sk102_cuenta`)**~~ → **HECHO (`sk100_arbol_copia_cuenta`)**: **+29.5% (2→1) / +54.3% (3→1)** (`-21.6 µs/paso`), `bit-exact=True`.",
-        "3. **Atención 27B:** `sk18h_prep2` + `sk18h_escribir2` (requiere unificar hook `do_kv_cache_update` + `forward` en vLLM).",
-        "4. **GDN 27B:** `gdn_arbol` + `pn122_cinta` (48 capas/paso; requiere doble buffer `cinta` compatible con CUDA Graph).",
+        "3. ~~**QSA Q4 (`sk46_qsa_partes` + `sk61bf_sig_had_q8`)**~~ → **HECHO (`sk46_qsa_partes_sig`, `atender_sig`)**: **+13.3–13.7%** (`-67 µs/paso` × 10 capas QSA), `bit-exact=True`.",
+        "4. **Atención 27B:** `sk18h_prep2` + `sk18h_escribir2` (requiere unificar hook `do_kv_cache_update` + `forward` en vLLM).",
+        "5. **GDN 27B:** `gdn_arbol` + `pn122_cinta` (48 capas/paso; requiere doble buffer `cinta` compatible con CUDA Graph).",
     ]
 
     TABLERO_MD.write_text("\n".join(md) + "\n", encoding="utf-8")
