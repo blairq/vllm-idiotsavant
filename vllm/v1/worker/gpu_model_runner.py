@@ -7022,6 +7022,13 @@ class GPUModelRunner(
         # Max workspace sizes should have been captured during warmup/profiling.
         lock_workspace()
 
+        try:
+            from vllm.idiotsavant import carga_q4
+
+            carga_q4.recortar_heap("fin capture_model")
+        except Exception:
+            pass
+
         end_time = time.perf_counter()
         elapsed_time = end_time - start_time
         cuda_graph_size = start_free_gpu_memory - end_free_gpu_memory

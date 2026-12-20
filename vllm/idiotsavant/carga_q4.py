@@ -16,6 +16,8 @@ no hace nada.
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import gc
 import os
 import pathlib
 import threading
@@ -24,6 +26,37 @@ from vllm.logger import init_logger
 
 log = init_logger(__name__)
 _anidado = [False]
+_libc = None
+
+
+def _rss_mib() -> float:
+    try:
+        with open("/proc/self/statm", encoding="utf-8") as f:
+            pages = int(f.read().split()[1])
+        return pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024)
+    except Exception:
+        return -1.0
+
+
+def recortar_heap(etiqueta: str = "") -> None:
+    """Devuelve al OS las paginas libres del heap glibc tras carga de pesos o captura
+    de grafos (gc.collect + malloc_trim(0)). Corre 1 vez al iniciar: 0 ns en inferencia."""
+    global _libc
+    antes = _rss_mib()
+    gc.collect()
+    try:
+        if _libc is None:
+            _libc = ctypes.CDLL("libc.so.6")
+            _libc.malloc_trim.argtypes = [ctypes.c_size_t]
+            _libc.malloc_trim.restype = ctypes.c_int
+        _libc.malloc_trim(0)
+    except Exception:
+        pass
+    despues = _rss_mib()
+    if antes > 0 and despues > 0:
+        tag = f" ({etiqueta})" if etiqueta else ""
+        log.info("[RAM trim%s] RSS %.0f -> %.0f MiB (liberados %.0f MiB)",
+                 tag, antes, despues, antes - despues)
 
 
 def soltar(carpeta: pathlib.Path) -> tuple[int, int]:
@@ -61,7 +94,10 @@ def soltando(modelo: str | os.PathLike | None, cada: float = 1.0,
         if activa:
             log.warning("VLLM_Q4_SOLTAR_CARGA=1: sin carpeta del checkpoint (%s), no "
                         "se suelta nada", modelo)
-        yield
+        try:
+            yield
+        finally:
+            recortar_heap("fin load_weights")
         return
     parar = threading.Event()
     vueltas = [0]
@@ -84,3 +120,4 @@ def soltando(modelo: str | os.PathLike | None, cada: float = 1.0,
         log.info("[Q4 soltar carga] DONTNEED sobre %d safetensors (%.1f GiB) durante "
                  "la carga: %d vueltas cada %.1f s y una al final", n, total / 2**30,
                  vueltas[0], cada)
+        recortar_heap("fin load_weights")

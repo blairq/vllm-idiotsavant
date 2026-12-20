@@ -37,6 +37,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.forward_context import get_forward_context
+from vllm.idiotsavant import a8_q4 as _a8_q4
 from vllm.idiotsavant import qsa_kv_int8_q4 as _q4
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionBackend
@@ -257,10 +258,8 @@ class Qwen4QSAKVInt8(Qwen4ExpQSAAttention):
             query[:t_w], key[:t_w], value[:t_w], slot, self.kv_cache, self._q4_ek,
             esp, m64,
         )
-        from vllm.idiotsavant import a8_q4, sig_q4
-
-        sg_b = a8_q4.empaquetar_signos_bits(signos)
-        g_fila = a8_q4._fila_lista(gate[:num_tokens])
+        sg_b = _a8_q4.empaquetar_signos_bits(signos)
+        g_fila = _a8_q4._fila_lista(gate[:num_tokens])
         if prefill:
             _q4.atender_prefill_sig(
                 num_tokens,

@@ -144,10 +144,20 @@ class Kernel:
             if r.returncode != 0:
                 raise RuntimeError(f"nvcc fallo ({self.src.name}):\n{r.stderr}")
             txt = pathlib.Path(out).read_text()
-        dest.write_text(txt)
+        tmp = dest.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(txt)
+        tmp.replace(dest)
         return txt
 
     def _ensamblar(self, ptx: str, verbose: bool = False):
+        if not verbose:
+            ckey = hashlib.sha256(
+                (ptx + f"|sm_{self.arch}|O{self.opt}|ptxas_{_version_nvcc()}|"
+                 + ("lineinfo|" if LINEINFO else "")).encode()
+            ).hexdigest()[:16]
+            cdest = _dir(self.src.stem) / f"{ckey}.cubin"
+            if cdest.is_file():
+                return cdest.read_bytes()
         with tempfile.TemporaryDirectory() as d:
             fp, fc = os.path.join(d, "k.ptx"), os.path.join(d, "k.cubin")
             pathlib.Path(fp).write_text(ptx)
@@ -160,6 +170,10 @@ class Kernel:
             if r.returncode != 0:
                 raise RuntimeError(f"ptxas fallo ({self.src.name}):\n{r.stderr}")
             cubin = pathlib.Path(fc).read_bytes()
+        if not verbose:
+            ctmp = cdest.with_suffix(f".{os.getpid()}.tmp")
+            ctmp.write_bytes(cubin)
+            ctmp.replace(cdest)
         return (cubin, r.stdout + r.stderr) if verbose else cubin
 
     def recursos(self) -> dict:
