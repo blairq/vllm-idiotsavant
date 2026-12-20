@@ -48,9 +48,11 @@ log = init_logger(__name__)
 HS, GRUPO, NMAX = 2048, 128, 8192
 GRUPOS = HS // GRUPO
 FILAS_MAX = 16
-# variante por filas: (entrada, filas que lleva, bloques por SM de su __launch_bounds__)
-VARIANTES = {1: ("m1", 1, 2), 2: ("m2", 2, 2), 8: ("q8", 8, 2), 16: ("q16", 16, 2)}
-BLOQUES_POR_SM = 2
+# variante por filas: (entrada, filas que lleva, bloques por SM)
+# Medido en grafo CUDA con L2 fria en RTX 3090 (82 SMs): 1 bloque/SM gana +8% a +25%
+# en todas las variantes (-178 us/paso en Qwen4-35B T=8) por mitad de cargas q8 y atomicAdd.
+VARIANTES = {1: ("m1", 1, 1), 2: ("m2", 2, 1), 8: ("q8", 8, 1), 16: ("q16", 16, 1)}
+BLOQUES_POR_SM = 1
 # |sum q (w4 - 8)| de un grupo en el int32 de la mma, y por la escala (producto ancho)
 COTA_GRUPO = 128 * 127 * 8
 COTA_MARLIN = 128 * 127 * 8
