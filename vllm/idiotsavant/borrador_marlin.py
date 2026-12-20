@@ -16,11 +16,11 @@ en el forward solo se leen atributos, estaticos al trazar.
 """
 from __future__ import annotations
 
-import logging
+from vllm.logger import init_logger
 
 import torch
 
-log = logging.getLogger("idiotsavant.pn157")
+log = init_logger(__name__)
 
 
 def _empacar_gptq(q: torch.Tensor, bits: int) -> torch.Tensor:
@@ -73,6 +73,15 @@ def marlin_de_empacado(packed: torch.Tensor, escala: torch.Tensor, in_f: int) ->
     return _Marlin(q, escala, bits, in_f // escala.shape[1])
 
 
+def _cuantizar_w8_rtn(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """RTN simetrico int8 por canal para lineales fp16/bf16 del borrador."""
+    wf = w.detach().float()
+    dt = w.dtype if w.dtype in (torch.float16, torch.bfloat16) else torch.float16
+    escala = (wf.abs().amax(dim=1, keepdim=True).clamp_min(1e-8) / 127.0).to(dt)
+    q = (wf / escala.float()).round().clamp_(-127, 127).to(torch.int8)
+    return q, escala
+
+
 def preparar(modelo, layers_attn) -> None:
     """Desde _build_context_kv_buffers (fin de load_weights): arma los pesos Marlin del borrador."""
     try:
@@ -90,6 +99,27 @@ def preparar(modelo, layers_attn) -> None:
         for a in ("_g157_kv",):
             if hasattr(modelo, a):
                 delattr(modelo, a)
+    # kernel_projection de las convs del borrador 27B ([1280 x 5120] fp16 >= 4M): Marlin W8A16 (+97 us/paso)
+    n_kp = 0
+    for capa in getattr(modelo, "layers", ()):
+        for attr in ("attention_conv", "mlp_conv"):
+            conv = getattr(capa, attr, None)
+            kp = getattr(conv, "kernel_projection", None) if conv is not None else None
+            w = getattr(kp, "weight", None) if kp is not None else None
+            if (isinstance(w, torch.Tensor) and w.dim() == 2 and w.is_cuda
+                    and w.dtype == torch.float16
+                    and getattr(kp, "bias", None) is None):
+                n, k = int(w.shape[0]), int(w.shape[1])
+                if n * k >= 4_000_000 and n % 64 == 0 and k % 128 == 0:
+                    try:
+                        q, esc = _cuantizar_w8_rtn(w.data)
+                        kp._g157 = _Marlin(q, esc, bits=8, grupo=-1)
+                        kp.weight.data = w.data.new_empty(0)
+                        n_kp += 1
+                    except Exception as e:
+                        log.warning("PN157: kernel_projection no se pudo pasar a Marlin (%s)", e)
+    if n_kp:
+        log.warning("PN157: %d kernel_projection del borrador en Marlin W8A16", n_kp)
 
 
 def kv_contexto(modelo, x: torch.Tensor, w: torch.Tensor, b):
