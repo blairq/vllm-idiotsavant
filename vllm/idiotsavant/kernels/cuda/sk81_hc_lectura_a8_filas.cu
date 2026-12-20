@@ -144,16 +144,16 @@ struct CNorma {
     int buf[2048];
 };
 
-struct CDown {                   // dinamica: 69.632 B
-    uint2 wd[8][16][32];         // fragmentos B de down: [warp][paso de k][lane]
-    uint2 xa[2][4][16][32];      // fragmentos A (xq): [filas 0-7 / 8-15][cuarto de K][paso][lane]
+struct CDown {                   // dinamica: 69.632 B (swizzle XOR por fila, 0 conflictos de banco)
+    uint4 wd[8][8][32];          // fragmentos B de down: [warp][g=0..7][chunk16 ^ g] (512 B/fila)
+    uint4 xa[2][4][8][32];       // fragmentos A (xq): [filas 0-7 / 8-15][cuarto de K][g=0..7][chunk16 ^ g]
     int red[2][4][16][8];
 };
 
 #define AQP 264  // paso de fila de aq en shared (en int16): sin conflictos de banco en up
 
 struct CUp {
-    uint2 wu[8][8][32];   // fragmentos B de up del bloque: [warp][paso de k][lane]
+    uint4 wu[8][8][16];   // fragmentos B de up: [warp][g=0..7][chunk16 ^ g] (256 B/fila)
     short aq[16][AQP];
     float ea[16];
     float cs[16][4][16];  // sigmoides: [fila][stream][canal]
@@ -327,31 +327,41 @@ sk81_down(Arg A)
     const unsigned s = d / 17, kq = wp & 3;
     const int T = A.T;
     const unsigned m0 = g < (unsigned)T ? 0xffffffffu : 0u, m1 = g + 8 < (unsigned)T ? 0xffffffffu : 0u;
-    const unsigned n = (2 * (d % 17) + (wp >> 2)) * 8 + g;
+    const unsigned n0 = (2 * (d % 17) + (wp >> 2)) * 8;
+    const unsigned n = n0 + g;
     const unsigned mn = n < (unsigned)A.R ? 0xffffffffu : 0u;
-    const size_t base = (size_t)s * 2048 + kq * 512 + tg * 8;
-    const int8_t* wq = A.qd + (size_t)min(n, (unsigned)A.R - 1) * 8192 + base;
+    const size_t base16 = (size_t)s * 2048 + kq * 512 + (size_t)lane * 16;
+    // 8 x cp.async.cg 16 B por fila contigua de 512 B (bypass L1, mitad de instrucciones)
 #pragma unroll
-    for (int kk = 0; kk < 16; ++kk) cp8(&S.wd[wp][kk][lane], wq + kk * 32);
+    for (unsigned r = 0; r < 8; ++r) {
+        const unsigned nr = min(n0 + r, (unsigned)A.R - 1);
+        cp16(&S.wd[wp][r][lane ^ r], A.qd + (size_t)nr * 8192 + base16);
+    }
     if (wp < 4) {
-        const int8_t* x0 = A.xq + (size_t)min(g, (unsigned)T - 1) * 8192 + base;
 #pragma unroll
-        for (int kk = 0; kk < 16; ++kk) cp8(&S.xa[0][kq][kk][lane], x0 + kk * 32);
+        for (unsigned r = 0; r < 8; ++r) {
+            const unsigned tr = min(r, (unsigned)T - 1);
+            cp16(&S.xa[0][kq][r][lane ^ r], A.xq + (size_t)tr * 8192 + base16);
+        }
         if (T > 8) {
-            const int8_t* x1 = A.xq + (size_t)min(g + 8, (unsigned)T - 1) * 8192 + base;
 #pragma unroll
-            for (int kk = 0; kk < 16; ++kk) cp8(&S.xa[1][kq][kk][lane], x1 + kk * 32);
+            for (unsigned r = 0; r < 8; ++r) {
+                const unsigned tr = min(r + 8, (unsigned)T - 1);
+                cp16(&S.xa[1][kq][r][lane ^ r], A.xq + (size_t)tr * 8192 + base16);
+            }
         }
     }
     asm volatile("cp.async.commit_group;\n" ::);
     asm volatile("cp.async.wait_all;\n" ::);
     __syncthreads();
     int c[4] = {0, 0, 0, 0};
+    const unsigned tg_hi = tg >> 1, tg_lo = tg & 1;
 #pragma unroll
-    for (int kk = 0; kk < 16; ++kk) {
-        const uint2 a0 = S.xa[0][kq][kk][lane];
-        const uint2 a1 = T > 8 ? S.xa[1][kq][kk][lane] : make_uint2(0u, 0u);
-        const uint2 b = S.wd[wp][kk][lane];
+    for (unsigned kk = 0; kk < 16; ++kk) {
+        const unsigned ch = (kk * 2 + tg_hi) ^ g;
+        const uint2 a0 = reinterpret_cast<const uint2*>(&S.xa[0][kq][g][ch])[tg_lo];
+        const uint2 a1 = T > 8 ? reinterpret_cast<const uint2*>(&S.xa[1][kq][g][ch])[tg_lo] : make_uint2(0u, 0u);
+        const uint2 b = reinterpret_cast<const uint2*>(&S.wd[wp][g][ch])[tg_lo];
         mma_s8(c, a0.x & m0, a1.x & m1, a0.y & m0, a1.y & m1, b.x & mn, b.y & mn);
     }
     S.red[wp >> 2][kq][g][tg * 2] = c[0];
@@ -383,11 +393,13 @@ sk81_up_aq(Arg A)
     const unsigned b = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
     const unsigned g = lane >> 2, tg = lane & 3;
     const int T = A.T;
-    // al entrar: los pesos de up del bloque a shared, sin esperar
+    // al entrar: los pesos de up del bloque a shared por cp.async.cg 16 B (4 emisiones en vez de 8)
     const unsigned sB = wp & 3, u = wp >> 2, c0 = b * 16;
-    const int8_t* src = A.qu + (size_t)(sB * 2048 + c0 + u * 8 + g) * 256 + tg * 8;
+    const unsigned r_sub = lane >> 4, ch16 = lane & 15;
+    const int8_t* src0 = A.qu + (size_t)(sB * 2048 + c0 + u * 8 + r_sub) * 256 + ch16 * 16;
 #pragma unroll
-    for (int kk = 0; kk < 8; ++kk) cp8(&S.wu[wp][kk][lane], src + kk * 32);
+    for (unsigned rr = 0; rr < 8; rr += 2)
+        cp16(&S.wu[wp][rr + r_sub][ch16 ^ (rr + r_sub)], src0 + (size_t)rr * 256);
     asm volatile("cp.async.commit_group;\n" ::);
     const float2 su2 = *reinterpret_cast<const float2*>(A.su + sB * 2048 + c0 + u * 8 + tg * 2);
     // aq [T][256] int16 de sk81_a16 (16 bytes por pedido) y ea
@@ -401,11 +413,12 @@ sk81_up_aq(Arg A)
     const short* a0p = S.aq[min(g, (unsigned)T - 1)] + tg * 8;
     const short* a1p = S.aq[min(g + 8, (unsigned)T - 1)] + tg * 8;
     const unsigned m0 = g < (unsigned)T ? 0xffffffffu : 0u, m1 = g + 8 < (unsigned)T ? 0xffffffffu : 0u;
+    const unsigned tg_hi = tg >> 1, tg_lo = tg & 1;
 #pragma unroll
-    for (int kk = 0; kk < 8; ++kk) {
+    for (unsigned kk = 0; kk < 8; ++kk) {
         const uint4 v0 = *reinterpret_cast<const uint4*>(a0p + kk * 32);
         const uint4 v1 = *reinterpret_cast<const uint4*>(a1p + kk * 32);
-        const uint2 bw = S.wu[wp][kk][lane];
+        const uint2 bw = reinterpret_cast<const uint2*>(&S.wu[wp][g][(kk * 2 + tg_hi) ^ g])[tg_lo];
         // bytes altos (s8) y bajos (u8) de los int16: 4 por registro, en el orden de k
         const unsigned h0 = __byte_perm(v0.x, v0.y, 0x7531) & m0, l0 = __byte_perm(v0.x, v0.y, 0x6420) & m0;
         const unsigned h2 = __byte_perm(v0.z, v0.w, 0x7531) & m0, l2 = __byte_perm(v0.z, v0.w, 0x6420) & m0;

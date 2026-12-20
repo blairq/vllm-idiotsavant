@@ -7,6 +7,20 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
+#ifndef SIGNOS_BITS
+#define SIGNOS_BITS 0
+#endif
+
+#if SIGNOS_BITS
+typedef unsigned char t_signos;
+__device__ __forceinline__ int aplicar_signo_bit(int xi, unsigned sg_bits, int e) {
+    const int n = -(int)((sg_bits >> e) & 1u);
+    return (xi ^ n) - n;
+}
+#else
+typedef int t_signos;
+#endif
+
 __device__ __forceinline__ unsigned bfly32(unsigned val, int lane_mask) {
     return __shfl_xor_sync(0xffffffff, val, lane_mask, 32);
 }
@@ -59,7 +73,7 @@ __device__ __forceinline__ void fwht256_lanes(int* x, int lane) {
 extern "C" __global__ void __launch_bounds__(128)
 sk_fwht128_f16(
     unsigned short* __restrict__ data,      // [M, 128] fp16 bits in-place
-    const int* __restrict__ signos,         // [128] +-1
+    const t_signos* __restrict__ signos,    // [128] +-1 o [16] bitmask
     int M)
 {
     const int warp_id = threadIdx.x >> 5;
@@ -69,13 +83,20 @@ sk_fwht128_f16(
 
     unsigned short* ptr = data + (size_t)row * 128 + lane * 4;
     int x[4];
+#if SIGNOS_BITS
+    const unsigned sg_bits = ((unsigned)__ldg(signos + (lane >> 1)) >> ((lane & 1) * 4)) & 15u;
+#endif
 
     #pragma unroll
     for (int e = 0; e < 4; ++e) {
         half h = *reinterpret_cast<const half*>(ptr + e);
         float f = __half2float(h);
         int xi = (int)roundf(f * 16384.0f);
+#if SIGNOS_BITS
+        x[e] = aplicar_signo_bit(xi, sg_bits, e);
+#else
         x[e] = xi * signos[lane * 4 + e];
+#endif
     }
 
     fwht128_lanes(x, lane);
@@ -93,7 +114,7 @@ sk_fwht128_f16(
 extern "C" __global__ void __launch_bounds__(128)
 sk_fwht256_f16(
     unsigned short* __restrict__ data,      // [M, 256] fp16 bits in-place
-    const int* __restrict__ signos,         // [256] +-1
+    const t_signos* __restrict__ signos,    // [256] +-1 o [32] bitmask
     int M)
 {
     const int warp_id = threadIdx.x >> 5;
@@ -103,13 +124,20 @@ sk_fwht256_f16(
 
     unsigned short* ptr = data + (size_t)row * 256 + lane * 8;
     int x[8];
+#if SIGNOS_BITS
+    const unsigned sg_bits = (unsigned)__ldg(signos + lane);
+#endif
 
     #pragma unroll
     for (int e = 0; e < 8; ++e) {
         half h = *reinterpret_cast<const half*>(ptr + e);
         float f = __half2float(h);
         int xi = (int)roundf(f * 16384.0f);
+#if SIGNOS_BITS
+        x[e] = aplicar_signo_bit(xi, sg_bits, e);
+#else
         x[e] = xi * signos[lane * 8 + e];
+#endif
     }
 
     fwht256_lanes(x, lane);
@@ -128,7 +156,7 @@ sk_fwht256_f16(
 extern "C" __global__ void __launch_bounds__(128)
 sk_fwht128_bf16(
     unsigned short* __restrict__ data,      // [M, 128] bf16 bits in-place
-    const int* __restrict__ signos,         // [128] +-1
+    const t_signos* __restrict__ signos,    // [128] +-1 o [16] bitmask
     int M)
 {
     const int warp_id = threadIdx.x >> 5;
@@ -138,13 +166,20 @@ sk_fwht128_bf16(
 
     unsigned short* ptr = data + (size_t)row * 128 + lane * 4;
     int x[4];
+#if SIGNOS_BITS
+    const unsigned sg_bits = ((unsigned)__ldg(signos + (lane >> 1)) >> ((lane & 1) * 4)) & 15u;
+#endif
 
     #pragma unroll
     for (int e = 0; e < 4; ++e) {
         __nv_bfloat16 h = *reinterpret_cast<const __nv_bfloat16*>(ptr + e);
         float f = __bfloat162float(h);
         int xi = (int)roundf(f * 16384.0f);
+#if SIGNOS_BITS
+        x[e] = aplicar_signo_bit(xi, sg_bits, e);
+#else
         x[e] = xi * signos[lane * 4 + e];
+#endif
     }
 
     fwht128_lanes(x, lane);
@@ -161,7 +196,7 @@ sk_fwht128_bf16(
 extern "C" __global__ void __launch_bounds__(128)
 sk_fwht256_bf16(
     unsigned short* __restrict__ data,      // [M, 256] bf16 bits in-place
-    const int* __restrict__ signos,         // [256] +-1
+    const t_signos* __restrict__ signos,    // [256] +-1 o [32] bitmask
     int M)
 {
     const int warp_id = threadIdx.x >> 5;
@@ -171,13 +206,20 @@ sk_fwht256_bf16(
 
     unsigned short* ptr = data + (size_t)row * 256 + lane * 8;
     int x[8];
+#if SIGNOS_BITS
+    const unsigned sg_bits = (unsigned)__ldg(signos + lane);
+#endif
 
     #pragma unroll
     for (int e = 0; e < 8; ++e) {
         __nv_bfloat16 h = *reinterpret_cast<const __nv_bfloat16*>(ptr + e);
         float f = __bfloat162float(h);
         int xi = (int)roundf(f * 16384.0f);
+#if SIGNOS_BITS
+        x[e] = aplicar_signo_bit(xi, sg_bits, e);
+#else
         x[e] = xi * signos[lane * 8 + e];
+#endif
     }
 
     fwht256_lanes(x, lane);

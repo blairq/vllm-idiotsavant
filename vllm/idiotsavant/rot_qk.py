@@ -82,6 +82,21 @@ def _signos_dev(D: int, dev: torch.device) -> torch.Tensor:
     return s
 
 
+_signos_bits: dict = {}
+
+
+def _signos_bits_dev(D: int, dev: torch.device) -> torch.Tensor:
+    idx = dev.index if dev.index is not None else 0
+    k = (D, idx)
+    b = _signos_bits.get(k)
+    if b is None:
+        s = _signos_dev(D, dev)
+        shifts = torch.arange(8, dtype=torch.uint8, device=dev)
+        b = (((s.view(-1, 8) < 0).to(torch.uint8) << shifts).sum(dim=1, dtype=torch.uint8)).contiguous()
+        _signos_bits[k] = b
+    return b
+
+
 def _get_kernel(D: int, dtype: torch.dtype):
     k = (D, dtype)
     if k in _kernels:
@@ -95,7 +110,7 @@ def _get_kernel(D: int, dtype: torch.dtype):
     try:
         from vllm.idiotsavant.kernels.ptx_lab import Kernel
         nombre = f"sk_fwht{D}_{sufijo}"
-        kern = Kernel("sk_fwht.cu", nombre, warps=4)
+        kern = Kernel("sk_fwht.cu", nombre, defs=["-DSIGNOS_BITS=1"], warps=4)
         kern.cargar()
         _kernels[k] = kern
         return kern
@@ -138,7 +153,7 @@ def rotar_tensor(x: torch.Tensor, D: int) -> None:
     kern = _get_kernel(D, x.dtype) if dev.type == "cuda" else None
     if kern is not None:
         grid_x = (M + 3) // 4
-        kern.lanzar((grid_x, 1), [flat, signos, M])
+        kern.lanzar((grid_x, 1), [flat, _signos_bits_dev(D, dev), M])
     else:
         out = _fwht_int_py(flat, signos, D)
         flat.copy_(out)

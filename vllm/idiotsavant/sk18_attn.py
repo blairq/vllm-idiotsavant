@@ -176,6 +176,7 @@ def _arbol() -> bool:
 
 
 _signos = {}
+_signos_bits = {}
 
 
 def _signos_dev(dev):
@@ -185,6 +186,16 @@ def _signos_dev(dev):
         s = (torch.randint(0, 2, (QD,), generator=g, device=dev).to(torch.int32) * 2 - 1).contiguous()
         _signos[dev.index] = s
     return s
+
+
+def _signos_bits_dev(dev):
+    b = _signos_bits.get(dev.index)
+    if b is None:
+        s = _signos_dev(dev)
+        shifts = torch.arange(8, dtype=torch.uint8, device=dev)
+        b = (((s.view(-1, 8) < 0).to(torch.uint8) << shifts).sum(dim=1, dtype=torch.uint8)).contiguous()
+        _signos_bits[dev.index] = b
+    return b
 
 
 def _rotar_q_prefill(query):
@@ -312,9 +323,9 @@ def _kernels(md="int8"):
                       decuant=Kernel("sk18i_decuant.cu", "sk18i_decuant", warps=1),
                       salida=Kernel("sk18i_salida.cu", "sk18i_salida", warps=1))
             ks["lado"] = Kernel("sk18i_lado.cu", "sk18i_lado", warps=4)
-            ks["escribir8"] = Kernel("sk18h_escribir2.cu", "sk18h_escribir2", defs=["-DROTV=1"], warps=1)
+            ks["escribir8"] = Kernel("sk18h_escribir2.cu", "sk18h_escribir2", defs=["-DROTV=1", "-DSIGNOS_BITS=1"], warps=1)
             ks["decuant8"] = Kernel("sk18h_decuant.cu", "sk18h_decuant", defs=["-DROTV=1"], warps=1)
-            ks["prep8"] = Kernel("sk18h_prep2.cu", "sk18h_prep2", warps=1)
+            ks["prep8"] = Kernel("sk18h_prep2.cu", "sk18h_prep2", defs=["-DSIGNOS_BITS=1"], warps=1)
             ks["espejo"] = Kernel("sk18h_batch2.cu", "sk18h_batch2",
                                   defs=defs + [f"-DHIB=1", f"-DESC8={ESC8}", f"-DWCAPW={WCAP}", f"-DSCH={SCH}"], warps=4)
             for x in ks.values():
@@ -326,15 +337,15 @@ def _kernels(md="int8"):
                   main8=Kernel("sk18h_batch2.cu", "sk18h_batch2", defs=defs + arb + [f"-DNWARPS={NW8}"], warps=NW8),
                   escribir=Kernel('sk18h_escribir2.cu',
                                   'sk18h_escribir2',
-                                  defs=_defs_escribir(), warps=1),
+                                  defs=_defs_escribir() + ["-DSIGNOS_BITS=1"], warps=1),
                   prep=Kernel('sk18h_prep2.cu',
-                              'sk18h_prep2', defs=arb, warps=1),
+                              'sk18h_prep2', defs=arb + ["-DSIGNOS_BITS=1"], warps=1),
                   union=Kernel("sk18h_union4.cu", "sk18h_union4", defs=defs, warps=1),
                   decuant=Kernel("sk18h_decuant.cu", _entrada_decuant(), defs=_defs_decuant(), warps=_warps_decuant()),
                   decuant1=Kernel("sk18h_decuant.cu", "sk18h_decuant", defs=["-DROTV=1"] if _rotv() else [], warps=1),
                   salida=Kernel("sk18h_salida.cu", "sk18h_salida", defs=["-DROTV=1"] if _rotv() else [], warps=1))
         if _arbol():
-            ks["prep30"] = Kernel("sk18h_prep2.cu", "sk18h_prep2", defs=arb + ["-DQSF=1"], warps=1)
+            ks["prep30"] = Kernel("sk18h_prep2.cu", "sk18h_prep2", defs=arb + ["-DQSF=1", "-DSIGNOS_BITS=1"], warps=1)
             ks["sk30"] = Kernel("sk30_decode_1pasada.cu", "sk30_decode",
                                 defs=_defs_sk30(), warps=4 * SK30_NQ)
             ks["sk30u"] = Kernel("sk30_decode_1pasada.cu", "sk30_union", defs=["-DROTV=1"] if _rotv() else [], warps=8)
@@ -573,7 +584,7 @@ def escribir(impl, layer, key, value, kv_cache, slot_mapping):
                                             nh, bs, blk, VSH, k16.stride(0), v16.stride(0), par])
         _espejar(impl, layer, ks, k16, v16, slot, n, dev, nh, bs, c)
     else:
-        ks["escribir"].lanzar((n, nh), [k16, v16, slot, raw, c.refs, _signos_dev(dev), nh, bs, blk, VSH, k16.stride(0), v16.stride(0)])
+        ks["escribir"].lanzar((n, nh), [k16, v16, slot, raw, c.refs, _signos_bits_dev(dev), nh, bs, blk, VSH, k16.stride(0), v16.stride(0)])
 
 
 def _md_actual(impl, layer=None):
@@ -604,7 +615,7 @@ def _espejar(impl, layer, ks, k16, v16, slot, n, dev, nh, bs, c):
     blk8 = bs * nh * 520
     ks["lado"].lanzar(((n + 127) // 128, 1), [slot, md.query_start_loc, md.seq_lens, slot2,
                                               bf.dueno, n, B, bs, VENT])
-    ks["escribir8"].lanzar((n, nh), [k16, v16, slot2, lado, c.refs8, _signos_dev(dev),
+    ks["escribir8"].lanzar((n, nh), [k16, v16, slot2, lado, c.refs8, _signos_bits_dev(dev),
                                      nh, bs, blk8, VSH, k16.stride(0), v16.stride(0)])
 
 
@@ -762,14 +773,14 @@ def _decode_uniforme(impl, query, kv_cache, md, output, B, L, capturando):
         sqb = bf.sq[: R * QPLANOS * 4]
         ks["prep"].lanzar((nt, nh * G), [q16, seq, c.refs, _signos_dev(dev), Qb, rq, sqb, lim, mqb, dcap,
                                          L, nh, G, MB, ZSH4, q16.stride(0)])
-        ks["prep8"].lanzar((nt, nh * G), [q16, seq, c.refs8, _signos_dev(dev), bf.Q8[: R * QD],
+        ks["prep8"].lanzar((nt, nh * G), [q16, seq, c.refs8, _signos_bits_dev(dev), bf.Q8[: R * QD],
                                           bf.lim8[:R], bf.mqb8[:R], bf.dcap8[:R],
                                           L, nh, G, MB, ZSH, q16.stride(0)])
     else:
         if _arbol() and MB == 64:
             # SK-30: prep2 con la escala de fila en float, decode en una pasada y union a la salida
             anc = mascara_arbol(dev, L, bf, capturando)
-            ks["prep30"].lanzar((nt, nh * G), [q16, seq, c.refs, _signos_dev(dev), Qb, lim, mqb, dcap, anc,
+            ks["prep30"].lanzar((nt, nh * G), [q16, seq, c.refs, _signos_bits_dev(dev), Qb, lim, mqb, dcap, anc,
                                                bf.abase[:R], bf.amask[:R], bf.qsf[:R], L, nh, G, MB, ZSH, q16.stride(0)])
             g30 = bf.gmax30
             ks["sk30"].lanzar((g30, B * nh), [Qb, bf.qsf[:R], raw, md.block_table, md.block_table.stride(0), seq,
@@ -782,10 +793,10 @@ def _decode_uniforme(impl, query, kv_cache, md, output, B, L, capturando):
             return
         elif _arbol():
             anc = mascara_arbol(dev, L, bf, capturando)
-            ks["prep"].lanzar((nt, nh * G), [q16, seq, c.refs, _signos_dev(dev), Qb, lim, mqb, dcap, anc,
+            ks["prep"].lanzar((nt, nh * G), [q16, seq, c.refs, _signos_bits_dev(dev), Qb, lim, mqb, dcap, anc,
                                              bf.abase[:R], bf.amask[:R], L, nh, G, MB, ZSH, q16.stride(0)])
         else:
-            ks["prep"].lanzar((nt, nh * G), [q16, seq, c.refs, _signos_dev(dev), Qb, lim, mqb, dcap, L, nh, G, MB, ZSH, q16.stride(0)])
+            ks["prep"].lanzar((nt, nh * G), [q16, seq, c.refs, _signos_bits_dev(dev), Qb, lim, mqb, dcap, L, nh, G, MB, ZSH, q16.stride(0)])
     bt = md.block_table
     bf.acumuladores()
     NX = bf.nx if ((mo == "int4")) else 0      # ranuras extra del espejo
@@ -1152,7 +1163,7 @@ def _kernels_prefill():
         from vllm.idiotsavant.kernels.ptx_lab import Kernel
         # BAL=0: cada pseudo-secuencia se parte en el mismo numero de grupos (el reparto balanceado del
         # decode supone pocas secuencias); la union tiene que usar el mismo paso_grupo.
-        ks = dict(prep=Kernel("sk18h_prep2.cu", "sk18h_prep2", defs=["-DARBOL=1", "-DQSF=1"], warps=1),
+        ks = dict(prep=Kernel("sk18h_prep2.cu", "sk18h_prep2", defs=["-DARBOL=1", "-DQSF=1", "-DSIGNOS_BITS=1"], warps=1),
                   sk30=Kernel("sk30_decode_1pasada.cu", "sk30_decode", defs=_defs_sk30() + ["-DBAL=0"],
                               warps=4 * SK30_NQ),
                   union=Kernel("sk30_decode_1pasada.cu", "sk30_union", defs=["-DBAL=0"], warps=8))
@@ -1238,7 +1249,7 @@ def _prefill_sk30(impl, query, kv_cache, md, output) -> bool:
     sms = torch.cuda.get_device_properties(dev).multi_processor_count
     g = _grupos_prefill(Bp * nh, R, bf, sms)
     signos = _signos_dev(dev)
-    ks["prep"].lanzar((nt, nh * G), [q16, pl["seq"], c.refs, signos, bf.Q[: R * QD], bf.lim[:R], bf.mqb[:R],
+    ks["prep"].lanzar((nt, nh * G), [q16, pl["seq"], c.refs, _signos_bits_dev(dev), bf.Q[: R * QD], bf.lim[:R], bf.mqb[:R],
                                      bf.dcap[:R], bf.anc[:nt], bf.abase[:R], bf.amask[:R], bf.qsf[:R],
                                      L, nh, G, _PF_FILAS, ZSH, q16.stride(0)])
     bt = pl["bt"]

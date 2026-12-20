@@ -89,10 +89,19 @@ sk25_cabeza_had_q8(const __half* __restrict__ x, const __half* __restrict__ a, c
 #pragma unroll
             for (int m = 16; m > 0; m >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, m);
             const float rs = rsqrtf(ss * (1.f / D) + eps);
+#if !W32
+            float wv[E];
+            cargar(w + lane * E, wv);
+#endif
 #pragma unroll
             for (int r = 0; r < E; ++r) {
                 const float zf = av[r];
-                const float y = xv[r] * rs * peso(w, lane * E + r) * (zf / (1.f + __expf(-zf)));
+#if !W32
+                const float wr = wv[r];
+#else
+                const float wr = peso(w, lane * E + r);
+#endif
+                const float y = xv[r] * rs * wr * (zf / (1.f + __expf(-zf)));
                 v[p][r] = __half2float(__float2half_rn(y));
             }
 #else

@@ -708,8 +708,9 @@ def _q8_siempre(capa, core_attn_out, q8) -> None:
     n = core_attn_out.shape[0]
     if n:
         x = core_attn_out.reshape(n, NV * VD)
-        a8_q4._kernel("sk42bf_had_q8.cu", "sk42bf_had_q8", 8).lanzar(
-            (n, 1), [x, capa.out_proj._q4a8_signos, q8[0], q8[1],
+        sg_b = a8_q4.empaquetar_signos_bits(capa.out_proj._q4a8_signos)
+        a8_q4._kernel("sk42bf_had_q8.cu", "sk42bf_had_q8", 8, defs=("-DSIGNOS_BITS=1",)).lanzar(
+            (n, 1), [x, sg_b, q8[0], q8[1],
                      capa.out_proj.input_global_scale, x.stride(0)])
 
 

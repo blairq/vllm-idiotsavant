@@ -65,7 +65,8 @@
 #define SK46_SHARED (OFF_T + 256 * 4)
 
 // round(127 * 2^16 * 2^(-f/256)), f = 0..255 (sk46_emu.TAB; el test compara).
-static __device__ const int SK46_TAB[256] = {
+// En __constant__ (sm_86: broadcast 1 ciclo, ahorra 1 KB de shared y copia de prologo).
+static __constant__ int SK46_TAB[256] = {
     8323072, 8300567, 8278123, 8255739, 8233416, 8211153, 8188951, 8166808,
     8144726, 8122703, 8100740, 8078836, 8056991, 8035205, 8013478, 7991810,
     7970201, 7948650, 7927157, 7905723, 7884346, 7863027, 7841766, 7820562,
@@ -209,10 +210,6 @@ sk46_qsa_partes(const signed char* Q,      // [T][8][256] int8, q rotada (de sk4
     const int t0 = pieza * TP, t1 = min(t0 + TP, NT);
     const int partida = P > 1;
 
-    int* tab = reinterpret_cast<int*>(sm + OFF_T);
-    tab[tid] = SK46_TAB[tid];
-    tab[tid + 128] = SK46_TAB[tid + 128];
-
     const int req = t2r[tok];
     const int reqok = (req >= 0) & (req < NREQ);
     const int* btr = bt + static_cast<long long>(min(max(req, 0), NREQ - 1)) * BTS;
@@ -224,8 +221,8 @@ sk46_qsa_partes(const signed char* Q,      // [T][8][256] int8, q rotada (de sk4
     const signed char* qf = Q + static_cast<long long>(fila0 + gid) * QD + 4 * tig;
 #pragma unroll
     for (int d = 0; d < 8; ++d) {
-        qb[d][0] = *reinterpret_cast<const unsigned*>(qf + 32 * d);
-        qb[d][1] = *reinterpret_cast<const unsigned*>(qf + 32 * d + 16);
+        qb[d][0] = __ldg(reinterpret_cast<const unsigned*>(qf + 32 * d));
+        qb[d][1] = __ldg(reinterpret_cast<const unsigned*>(qf + 32 * d + 16));
     }
     const int mq[2] = {mqb[fila0 + 2 * tig], mqb[fila0 + 2 * tig + 1]};
 
@@ -371,7 +368,7 @@ sk46_qsa_partes(const signed char* Q,      // [T][8][256] int8, q rotada (de sk4
                 const long long tq = (d * mq[b] + 32768) >> 16;
                 const int t = static_cast<int>(min(max(tq, 0ll), static_cast<long long>(TMAX)));
                 const int n = t >> 8;
-                int w = (tab[t & 255] + ((1 << n) >> 1)) >> n;
+                int w = (SK46_TAB[t & 255] + ((1 << n) >> 1)) >> n;
                 w = n >= OCT ? 0 : w;
                 w &= -ok;
                 S[b] += w;

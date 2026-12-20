@@ -257,12 +257,31 @@ def preparar_moe(blk: nn.Module, prefix: str) -> None:
 _k: dict = {}
 
 
-def _kernel(archivo: str, entrada: str, warps: int):
-    clave = (torch.cuda.current_device(), entrada)
+_sg_bits_cache: dict = {}
+
+
+def empaquetar_signos_bits(signos: torch.Tensor) -> torch.Tensor:
+    """Empaqueta signos int32 +-1 [D] en bitmask uint8 [D // 8] (bit r = s[8*i+r] < 0).
+
+    Se cachea por (data_ptr, device, numel): costo 0 en decode (1 byte por hilo en vez de 32).
+    """
+    if signos.dtype == torch.uint8:
+        return signos
+    clave = (signos.data_ptr(), signos.device, signos.numel())
+    b = _sg_bits_cache.get(clave)
+    if b is None:
+        shifts = torch.arange(8, dtype=torch.uint8, device=signos.device)
+        b = (((signos.reshape(-1, 8) < 0).to(torch.uint8) << shifts).sum(dim=1, dtype=torch.uint8)).contiguous()
+        _sg_bits_cache[clave] = b
+    return b
+
+
+def _kernel(archivo: str, entrada: str, warps: int, defs=()):
+    clave = (torch.cuda.current_device(), entrada, tuple(defs))
     if clave not in _k:
         from vllm.idiotsavant.kernels.ptx_lab import Kernel
 
-        k = Kernel(archivo, entrada, warps=warps)
+        k = Kernel(archivo, entrada, defs=list(defs), warps=warps)
         k.cargar()
         _k[clave] = k
     return _k[clave]
@@ -304,8 +323,9 @@ def q8_cuda(x: torch.Tensor, signos: torch.Tensor, gscale: torch.Tensor):
     esc = torch.empty((T, 1), dtype=torch.float32, device=x.device)
     if T:
         _avisar("primera entrada int8 rotada (SK-42bf)", T)
-        _kernel("sk42bf_had_q8.cu", "sk42bf_had_q8", 8).lanzar(
-            (T, 1), [x, signos, q, esc, gscale, x.stride(0)]
+        sg_b = empaquetar_signos_bits(signos)
+        _kernel("sk42bf_had_q8.cu", "sk42bf_had_q8", 8, defs=("-DSIGNOS_BITS=1",)).lanzar(
+            (T, 1), [x, sg_b, q, esc, gscale, x.stride(0)]
         )
     return q, esc
 
@@ -336,8 +356,9 @@ def q8r_cuda(x: torch.Tensor, signos: torch.Tensor, gscale: torch.Tensor):
     esc = torch.empty((T, 1), dtype=torch.float32, device=x.device)
     yb = torch.empty((T, HS), dtype=torch.bfloat16, device=x.device)
     if T:
-        _kernel("sk42bfr_had_q8.cu", "sk42bfr_had_q8", 8).lanzar(
-            (T, 1), [x, signos, q, esc, gscale, yb, x.stride(0)]
+        sg_b = empaquetar_signos_bits(signos)
+        _kernel("sk42bfr_had_q8.cu", "sk42bfr_had_q8", 8, defs=("-DSIGNOS_BITS=1",)).lanzar(
+            (T, 1), [x, sg_b, q, esc, gscale, yb, x.stride(0)]
         )
     return yb, q, esc
 
@@ -349,7 +370,11 @@ def silu_q8_cuda(gu: torch.Tensor, gscale: torch.Tensor):
     R = gu.shape[0]
     q = torch.empty((R, BLOQUE_DOWN), dtype=torch.int8, device=gu.device)
     esc = torch.empty((R, 1), dtype=torch.float32, device=gu.device)
-    if R:
+    if R > 2048:
+        _kernel("sk23bf_silu_had_q8.cu", "sk23bf", 4, defs=("-DNW_BLK=4",)).lanzar(
+            ((R + 3) // 4, 1), [gu, q, esc, gscale, R]
+        )
+    elif R:
         _kernel("sk23bf_silu_had_q8.cu", "sk23bf", 1).lanzar(
             (R, 1), [gu, q, esc, gscale]
         )

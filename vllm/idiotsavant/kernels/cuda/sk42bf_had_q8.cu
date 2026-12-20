@@ -43,10 +43,18 @@
 #include <stdint.h>
 
 // x: entrada [T, 2048] bf16 (se leen sus bits), filas de paso sx elementos (multiplo de 8);
-// signos: [2048] int32 +-1; q: int8 [T, 2048]; esc: [T] fp32 ya por gscale[0].
-// x, q y signos alineados a 16 bytes.
+// signos: [2048] int32 +-1 (o uint8[256] bitmask con -DSIGNOS_BITS=1: bit r de byte tid = s[8*tid+r] < 0);
+// q: int8 [T, 2048]; esc: [T] fp32 ya por gscale[0]. x, q y signos alineados a 16 bytes.
+#ifndef SIGNOS_BITS
+#define SIGNOS_BITS 0
+#endif
 extern "C" __global__ void __launch_bounds__(256)
-sk42bf_had_q8(const unsigned short* __restrict__ x, const int* __restrict__ signos,
+sk42bf_had_q8(const unsigned short* __restrict__ x,
+#if SIGNOS_BITS
+              const unsigned char* __restrict__ signos,
+#else
+              const int* __restrict__ signos,
+#endif
               int8_t* __restrict__ q, float* __restrict__ esc, const float* __restrict__ gscale,
               int sx)
 {
@@ -58,10 +66,14 @@ sk42bf_had_q8(const unsigned short* __restrict__ x, const int* __restrict__ sign
 
     const uint4 ux = *reinterpret_cast<const uint4*>(x + (size_t)t * (unsigned)sx + c0);
     const unsigned short* hx = reinterpret_cast<const unsigned short*>(&ux);
+#if SIGNOS_BITS
+    const unsigned sg_bits = (unsigned)__ldg(signos + threadIdx.x);
+#else
     uint4 us[2];
     us[0] = *reinterpret_cast<const uint4*>(signos + c0);
     us[1] = *reinterpret_cast<const uint4*>(signos + c0 + 4);
     const unsigned* sg = reinterpret_cast<const unsigned*>(us);
+#endif
 
     // 1. mag y exponente de cada bf16
     unsigned mg[8], ee[8], em = 1;
@@ -91,7 +103,11 @@ sk42bf_had_q8(const unsigned short* __restrict__ x, const int* __restrict__ sign
         const unsigned k = (unsigned)min(max(-s, 1), 16);
         const unsigned der = (mg[r] + (1u << (k - 1))) >> k;
         const unsigned mag = s >= 0 ? izq : der;
+#if SIGNOS_BITS
+        const unsigned neg = (hx[r] >> 15) ^ ((sg_bits >> r) & 1u);
+#else
         const unsigned neg = (hx[r] >> 15) ^ (sg[r] >> 31);
+#endif
         v[r] = (int)((mag ^ (0u - neg)) + neg);
     }
 

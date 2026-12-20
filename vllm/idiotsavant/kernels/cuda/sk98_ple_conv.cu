@@ -42,6 +42,7 @@
 // j < 9 + L - 1 con h(j + 1) (upstream: candidate_state), salvo con el bloque nulo (0),
 // que no se escribe (y en decode da salida 0, como upstream; en verificacion upstream la
 // calcula con estado 0). Cada hilo lee sus 9 columnas antes de escribir.
+#include <stdint.h>
 #define FMAX 8
 #define VEN 9
 #define DIL 3
@@ -74,31 +75,38 @@ sk98_ple_conv(const unsigned short* x, long long sx,          // [N][D]
     const int c = blockIdx.x * 128 + threadIdx.x;
     const int r = blockIdx.y;
     if (c >= D || r >= R) return;
-    const int q0 = qsl ? qsl[r] : r;
-    const int L = qsl ? min(qsl[r + 1] - q0, FMAX) : 1;
+    const int q0 = qsl ? __ldg(qsl + r) : r;
+    const int L = qsl ? min(__ldg(qsl + r + 1) - q0, FMAX) : 1;
     if (L <= 0) return;
-    const int s = sidx[static_cast<long long>(r) * ss];
+    const int s = __ldg(sidx + static_cast<long long>(r) * ss);
     const bool valido = s != BLOQUE_NULO;
-    const bool con_estado = valido && (inicial == nullptr || inicial[r] != 0);
+    const bool con_estado = valido && (inicial == nullptr || __ldg(inicial + r) != 0);
 
-    float hist[VEN + FMAX];
     unsigned short hb[VEN + FMAX];
     unsigned short* eb = est + static_cast<long long>(valido ? s : 0) * sb
                        + static_cast<long long>(c) * sd;
-    const int off = nacc ? min(max(nacc[r] - 1, 0), MAXL - 1) : 0;
+    const int off = nacc ? min(max(__ldg(nacc + r) - 1, 0), MAXL - 1) : 0;
 #pragma unroll
     for (int j = 0; j < VEN; ++j) {
-        const int col = off + (ventana ? ventana[r * VEN + j] : j);  // [arbol] relativa
+        const int col = off + (ventana ? __ldg(ventana + r * VEN + j) : j);  // [arbol] relativa
         hb[j] = con_estado ? eb[static_cast<long long>(col) * sc] : 0;
     }
 #pragma unroll
     for (int i = 0; i < FMAX; ++i)
-        hb[VEN + i] = i < L ? x[static_cast<long long>(q0 + i) * sx + c] : 0;
-#pragma unroll
-    for (int j = 0; j < VEN + FMAX; ++j) hist[j] = sk98_f(hb[j]);
+        hb[VEN + i] = i < L ? __ldg(x + static_cast<long long>(q0 + i) * sx + c) : 0;
 
-    const float w0 = sk98_f(w[4 * c]), w1 = sk98_f(w[4 * c + 1]);
-    const float w2 = sk98_f(w[4 * c + 2]), w3 = sk98_f(w[4 * c + 3]);
+    float w0, w1, w2, w3;
+    const unsigned short* wp = w + 4 * c;
+    if ((reinterpret_cast<uintptr_t>(wp) & 7u) == 0) {
+        const uint2 wv = __ldg(reinterpret_cast<const uint2*>(wp));
+        w0 = sk98_f(static_cast<unsigned short>(wv.x & 0xffffu));
+        w1 = sk98_f(static_cast<unsigned short>(wv.x >> 16));
+        w2 = sk98_f(static_cast<unsigned short>(wv.y & 0xffffu));
+        w3 = sk98_f(static_cast<unsigned short>(wv.y >> 16));
+    } else {
+        w0 = sk98_f(__ldg(wp)); w1 = sk98_f(__ldg(wp + 1));
+        w2 = sk98_f(__ldg(wp + 2)); w3 = sk98_f(__ldg(wp + 3));
+    }
     // decode (nacc nulo): con el bloque nulo la salida es 0 (upstream la multiplica por
     // valid_state); en verificacion se calcula con estado 0 (upstream: valid_tokens).
     const bool salida_cero = !valido && nacc == nullptr;
@@ -107,9 +115,9 @@ sk98_ple_conv(const unsigned short* x, long long sx,          // [N][D]
         if (i >= L) break;
         float t0, t1, t2;
         if (padre == nullptr) {
-            t0 = hist[i];
-            t1 = hist[i + DIL];
-            t2 = hist[i + 2 * DIL];
+            t0 = sk98_f(hb[i]);
+            t1 = sk98_f(hb[i + DIL]);
+            t2 = sk98_f(hb[i + 2 * DIL]);
         } else {
             // arbol: el camino por los padres (la fila 0 sigue en la ventana)
             int h = VEN + i, lugar[3];
@@ -117,18 +125,18 @@ sk98_ple_conv(const unsigned short* x, long long sx,          // [N][D]
             for (int k = 2; k >= 0; --k) {
 #pragma unroll
                 for (int p = 0; p < DIL; ++p)
-                    h = h > VEN ? h - padre[q0 + h - VEN] : max(h - 1, 0);  // [arbol] salto
+                    h = h > VEN ? h - __ldg(padre + q0 + h - VEN) : max(h - 1, 0);  // [arbol] salto
                 lugar[k] = h;
             }
-            t0 = hist[lugar[0]];
-            t1 = hist[lugar[1]];
-            t2 = hist[lugar[2]];
+            t0 = sk98_f(hb[lugar[0]]);
+            t1 = sk98_f(hb[lugar[1]]);
+            t2 = sk98_f(hb[lugar[2]]);
         }
         float acc = 0.f;
         acc = __fmaf_rn(w0, t0, acc);
         acc = __fmaf_rn(w1, t1, acc);
         acc = __fmaf_rn(w2, t2, acc);
-        acc = __fmaf_rn(w3, hist[VEN + i], acc);
+        acc = __fmaf_rn(w3, sk98_f(hb[VEN + i]), acc);
         const float v = sk98_f(sk98_bf16(acc));
         const float y = __fdividef(v, 1.f + __expf(-v));
         out[static_cast<long long>(q0 + i) * so + c] = salida_cero ? 0 : sk98_bf16(y);

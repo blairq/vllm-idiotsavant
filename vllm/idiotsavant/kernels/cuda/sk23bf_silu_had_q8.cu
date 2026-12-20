@@ -59,11 +59,26 @@ __device__ __forceinline__ float rec_det(float d) {
 }
 
 // gu: [R][512] bf16 (gate | up), filas contiguas; q: [R][256] int8; esc: [R] fp32; gscale: [1].
-extern "C" __global__ void __launch_bounds__(32)
+// Con -DNW_BLK=4 (4 warps/bloque, grilla (ceil(R/4), 1), parametro extra R) evita el tope de
+// 16 bloques/SM (33% ocupacion) de sm_86 manteniendo 0 shared y 0 barreras.
+#ifndef NW_BLK
+#define NW_BLK 1
+#endif
+extern "C" __global__ void __launch_bounds__(NW_BLK * 32)
 sk23bf(const unsigned short* __restrict__ gu, int8_t* __restrict__ q, float* __restrict__ esc,
-       const float* __restrict__ gscale)
+       const float* __restrict__ gscale
+#if NW_BLK > 1
+       , unsigned R
+#endif
+)
 {
+#if NW_BLK > 1
+    const unsigned fila = blockIdx.x * (unsigned)NW_BLK + (threadIdx.x >> 5);
+    const unsigned lane = threadIdx.x & 31u;
+    if (fila >= R) return;
+#else
     const unsigned fila = blockIdx.x, lane = threadIdx.x;
+#endif
     const unsigned short* xf = gu + (size_t)fila * 512u + lane * 8u;
     const uint4 g4 = *reinterpret_cast<const uint4*>(xf);
     const uint4 u4 = *reinterpret_cast<const uint4*>(xf + 256);

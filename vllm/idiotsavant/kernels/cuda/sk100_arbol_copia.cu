@@ -52,23 +52,38 @@ sk100_arbol_copia(const long long* tabla, int Z,
     }
     if (!h) return;
     const long long* e = tabla + 7LL * z;
-    unsigned char* base = reinterpret_cast<unsigned char*>(e[0]);
-    const long long* sm = reinterpret_cast<const long long*>(e[1]);
-    const long long pb = e[2], off0 = e[3], pt = e[4], bs = e[5], largo = e[6];
+    unsigned char* base = reinterpret_cast<unsigned char*>(__ldg(e));
+    const long long* sm = reinterpret_cast<const long long*>(__ldg(e + 1));
+    const long long pb = __ldg(e + 2), off0 = __ldg(e + 3), pt = __ldg(e + 4);
+    const long long bs = __ldg(e + 5), largo = __ldg(e + 6);
     const long long fs = static_cast<long long>(r) * T + l;
     const long long fd = static_cast<long long>(r) * T + dd;
-    const long long ss = sm ? sm[fs] : fs;
-    const long long sd = sm ? sm[fd] : fd;
+    const long long ss = sm ? __ldg(sm + fs) : fs;
+    const long long sd = sm ? __ldg(sm + fd) : fd;
     if (ss < 0 || sd < 0) return;
-    const unsigned char* src = base + (ss / bs) * pb + off0 + (ss % bs) * pt;
-    unsigned char* dst = base + (sd / bs) * pb + off0 + (sd % bs) * pt;
-    const bool palabras = ((reinterpret_cast<unsigned long long>(src) |
-                            reinterpret_cast<unsigned long long>(dst) |
-                            static_cast<unsigned long long>(largo)) & 3ull) == 0;
-    if (palabras) {
+    long long b_s, o_s, b_d, o_d;
+    if ((bs & (bs - 1)) == 0) {
+        const int sh = __ffsll(bs) - 1;
+        const long long mask = bs - 1;
+        b_s = ss >> sh; o_s = ss & mask;
+        b_d = sd >> sh; o_d = sd & mask;
+    } else {
+        b_s = ss / bs; o_s = ss % bs;
+        b_d = sd / bs; o_d = sd % bs;
+    }
+    const unsigned char* src = base + b_s * pb + off0 + o_s * pt;
+    unsigned char* dst = base + b_d * pb + off0 + o_d * pt;
+    const unsigned long long al = reinterpret_cast<unsigned long long>(src) |
+                                  reinterpret_cast<unsigned long long>(dst) |
+                                  static_cast<unsigned long long>(largo);
+    if ((al & 15ull) == 0) {
+        const uint4* s16 = reinterpret_cast<const uint4*>(src);
+        uint4* d16 = reinterpret_cast<uint4*>(dst);
+        for (long long k = threadIdx.x; k < (largo >> 4); k += blockDim.x) d16[k] = s16[k];
+    } else if ((al & 3ull) == 0) {
         const unsigned* s4 = reinterpret_cast<const unsigned*>(src);
         unsigned* d4 = reinterpret_cast<unsigned*>(dst);
-        for (long long k = threadIdx.x; k < largo / 4; k += blockDim.x) d4[k] = s4[k];
+        for (long long k = threadIdx.x; k < (largo >> 2); k += blockDim.x) d4[k] = s4[k];
     } else {
         for (long long k = threadIdx.x; k < largo; k += blockDim.x) dst[k] = src[k];
     }

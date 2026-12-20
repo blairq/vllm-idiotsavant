@@ -65,11 +65,19 @@ __device__ __forceinline__ float rec_det(float d) {
 }
 
 // a: salida de la atencion [T, 2048] bf16, filas de paso sa; g: compuerta [T, 2048] bf16, paso sg
-// (pasos en elementos, multiplos de 8); signos: [2048] int32 +-1; q: int8 [T, 2048]; esc: [T] fp32
-// ya por gscale[0]. a, g, q y signos alineados a 16 bytes.
+// (pasos en elementos, multiplos de 8); signos: [2048] int32 +-1 (o uint8[256] bitmask con
+// -DSIGNOS_BITS=1); q: int8 [T, 2048]; esc: [T] fp32 ya por gscale[0].
+#ifndef SIGNOS_BITS
+#define SIGNOS_BITS 0
+#endif
 extern "C" __global__ void __launch_bounds__(256)
 sk61bf_sig_had_q8(const unsigned short* __restrict__ a, const unsigned short* __restrict__ g,
-                  const int* __restrict__ signos, int8_t* __restrict__ q,
+#if SIGNOS_BITS
+                  const unsigned char* __restrict__ signos,
+#else
+                  const int* __restrict__ signos,
+#endif
+                  int8_t* __restrict__ q,
                   float* __restrict__ esc, const float* __restrict__ gscale, int sa, int sg)
 {
     __shared__ int su[8][256];
@@ -82,10 +90,14 @@ sk61bf_sig_had_q8(const unsigned short* __restrict__ a, const unsigned short* __
     const uint4 ug = *reinterpret_cast<const uint4*>(g + (size_t)t * (unsigned)sg + c0);
     const unsigned short* ha = reinterpret_cast<const unsigned short*>(&ua);
     const unsigned short* hg = reinterpret_cast<const unsigned short*>(&ug);
+#if SIGNOS_BITS
+    const unsigned sg_bits = (unsigned)__ldg(signos + threadIdx.x);
+#else
     uint4 us[2];
     us[0] = *reinterpret_cast<const uint4*>(signos + c0);
     us[1] = *reinterpret_cast<const uint4*>(signos + c0 + 4);
     const unsigned* sgn = reinterpret_cast<const unsigned*>(us);
+#endif
 
     // 0. compuerta: x = bf16(a * sig(gate))
     unsigned short hx[8];
@@ -125,7 +137,11 @@ sk61bf_sig_had_q8(const unsigned short* __restrict__ a, const unsigned short* __
         const unsigned k = (unsigned)min(max(-s, 1), 16);
         const unsigned der = (mg[r] + (1u << (k - 1))) >> k;
         const unsigned mag = s >= 0 ? izq : der;
+#if SIGNOS_BITS
+        const unsigned neg = ((unsigned)hx[r] >> 15) ^ ((sg_bits >> r) & 1u);
+#else
         const unsigned neg = ((unsigned)hx[r] >> 15) ^ (sgn[r] >> 31);
+#endif
         v[r] = (int)((mag ^ (0u - neg)) + neg);
     }
 

@@ -138,8 +138,9 @@ def sig_q8_cuda(
                 T,
             )
         _primera.add(T)
-        a8_q4._kernel("sk61bf_sig_had_q8.cu", "sk61bf_sig_had_q8", 8).lanzar(
-            (T, 1), [a, gate, signos, q, esc, gscale, a.stride(0), gate.stride(0)]
+        sg_b = a8_q4.empaquetar_signos_bits(signos)
+        a8_q4._kernel("sk61bf_sig_had_q8.cu", "sk61bf_sig_had_q8", 8, defs=("-DSIGNOS_BITS=1",)).lanzar(
+            (T, 1), [a, gate, sg_b, q, esc, gscale, a.stride(0), gate.stride(0)]
         )
     return q, esc
 

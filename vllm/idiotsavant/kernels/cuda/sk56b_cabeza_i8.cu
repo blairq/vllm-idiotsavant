@@ -52,6 +52,15 @@ __device__ __forceinline__ uint4 cargar16(const int8_t* p) {
     return __ldg(reinterpret_cast<const uint4*>(p));
 }
 
+// Pesos de streaming (250 MB de lm_head): bypass L1 en sm_86 para no expulsar x/escalas (como SK-94).
+__device__ __forceinline__ uint4 cargar16_na(const int8_t* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
 extern "C" __global__ void __launch_bounds__(NW * 32, 2)
 sk56b_cabeza_i8(const int8_t* __restrict__ x, const float* __restrict__ sx,
                 const int8_t* __restrict__ w, const float* __restrict__ sw,
@@ -83,11 +92,18 @@ sk56b_cabeza_i8(const int8_t* __restrict__ x, const float* __restrict__ sx,
 #pragma unroll
         for (int r = 0; r < 4; ++r) acc[j][r] = 0;
 
+#ifndef UNROLL_K
+#define UNROLL_K 4
+#endif
+#if UNROLL_K == 2
+#pragma unroll 2
+#else
 #pragma unroll 4
+#endif
     for (int k = 0; k < kw; k += 64) {
         uint4 a[2], b[NT];
 #pragma unroll
-        for (int j = 0; j < NT; ++j) b[j] = cargar16(pb[j] + k);
+        for (int j = 0; j < NT; ++j) b[j] = cargar16_na(pb[j] + k);
 #pragma unroll
         for (int h = 0; h < 2; ++h) a[h] = va[h] ? cargar16(pa[h] + k) : make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
