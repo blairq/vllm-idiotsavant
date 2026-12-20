@@ -60,13 +60,14 @@ sk91_orden(const int* __restrict__ ids8, int* __restrict__ sorted_ids, int* __re
     const int ini = min(w * tramo, pares), fin = min(ini + tramo, pares);
     const unsigned menores = (1u << lane) - 1u;
 
-    for (int i = tid; i < WARPS * EXPERTOS; i += HILOS) (&cnt[0][0])[i] = 0;
+    for (int i = tid; i < (WARPS * EXPERTOS) / 4; i += HILOS)
+        reinterpret_cast<uint4*>(&cnt[0][0])[i] = make_uint4(0u, 0u, 0u, 0u);
     __syncthreads();
 
     // 1) conteo por warp
     for (int s = ini; s < fin; s += 32) {
         const int p = s + lane;
-        const int leido = p < fin ? ids8[p] : -1;
+        const int leido = p < fin ? __ldg(ids8 + p) : -1;
         const bool vale = (unsigned)leido < (unsigned)EXPERTOS;
         const int e = vale ? leido : -1 - lane;
         const unsigned grupo = __match_any_sync(0xffffffffu, e);
@@ -118,7 +119,7 @@ sk91_orden(const int* __restrict__ ids8, int* __restrict__ sorted_ids, int* __re
     // 3) ubicacion, en orden
     for (int s = ini; s < fin; s += 32) {
         const int p = s + lane;
-        const int leido = p < fin ? ids8[p] : -1;
+        const int leido = p < fin ? __ldg(ids8 + p) : -1;
         const bool vale = (unsigned)leido < (unsigned)EXPERTOS;
         const int e = vale ? leido : -1 - lane;
         const unsigned grupo = __match_any_sync(0xffffffffu, e);

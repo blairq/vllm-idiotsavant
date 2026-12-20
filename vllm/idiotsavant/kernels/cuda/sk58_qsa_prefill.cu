@@ -43,7 +43,7 @@
 #define TK 32
 #define NT 65
 #define NTAB (NT * TK)
-#define ETA 4
+#define ETA 2
 #define KST 272
 #define WST 112
 #define ZSH 13
@@ -61,8 +61,8 @@
 #define SK58_SG6 0x39bfb57eu
 #define SK58_SG7 0x0465ef7eu
 #define OFF_K 0
-#define OFF_V (2 * TK * KST)
-#define OFF_E (4 * TK * KST)
+#define OFF_V 0
+#define OFF_E (2 * TK * KST)
 #define OFF_F (OFF_E + ETA * TK * 4)
 #define OFF_W (OFF_F + ETA * TK * 4)
 #define OFF_M (OFF_W + G * WST)
@@ -71,7 +71,8 @@
 #define OFF_T (OFF_S + 4 * G * 8)
 #define OFF_D (OFF_T + 256 * 4)
 #define OFF_U (OFF_D + NTAB * 4)
-#define SK58_SHARED (OFF_U + 16)
+#define OFF_Z (OFF_U + 16)
+#define SK58_SHARED (OFF_Z + NTAB * G * 4)
 
 // round(127 * 2^16 * 2^(-f/256)), f = 0..255 (sk58_emu.TAB; el test compara).
 static __device__ const int SK58_TAB[256] = {
@@ -195,7 +196,7 @@ static __device__ __forceinline__ void sk58_copiar4(unsigned char* dst, const si
     for (int c = 0; c < 4; ++c) sk58_cp16(dst + 16 * c, src + 16 * c, n);
 }
 
-extern "C" __global__ void __launch_bounds__(128, 2)
+extern "C" __global__ void __launch_bounds__(128, 1)
 sk58_qsa_prefill(const signed char* Q,      // [T][8][256] int8, q rotada (de sk47)
                  const int* mqb,            // [T][8] (de sk47)
                  const signed char* pool,   // bloques de BLK bytes, alineado a 16
@@ -279,12 +280,11 @@ sk58_qsa_prefill(const signed char* Q,      // [T][8][256] int8, q rotada (de sk
             *reinterpret_cast<int*>(sm + OFF_F + ek * 4) = ok;
         }
     };
-    const auto cargar_kv = [&](int tile, int e) {
+    const auto cargar_v = [&](int tile, int e) {
         int ok;
         long long base;
         const int fh = entrada(tile, ok, base);
         const int ek = e * TK + lkey;
-        sk58_copiar4(sm + OFF_K + ek * KST + lcua, pool + base + fh * QD + lcua, ok << 4);
         sk58_copiar4(sm + OFF_V + ek * KST + lcua, pool + base + koff + fh * QD + lcua,
                      ok << 4);
         if ((tid & 3) == 0) {
@@ -308,28 +308,29 @@ sk58_qsa_prefill(const signed char* Q,      // [T][8][256] int8, q rotada (de sk
         c[1] = r[1];
     };
 
-    // ---- Pasada A: maximo exacto de la fila gid y XM, cuatro etapas de K ----
+    // ---- Pasada A: maximo exacto de la fila gid y XM, guarda z en shared ----
+    int* sz = reinterpret_cast<int*>(sm + OFF_Z);
     int m = MINIT, xm = 0;
-#pragma unroll
-    for (int s = 0; s < ETA - 1; ++s) {
-        cargar_k(s, s);
-        sk58_cerrar();
-    }
+    cargar_k(0, 0);
+    sk58_cerrar();
     for (int it = 0; it < ntiles; ++it) {
-        const int e = it & (ETA - 1);
-        cargar_k(it + ETA - 1, (it + ETA - 1) & (ETA - 1));   // pasado ntiles: 0 bytes
+        const int e = it & 1;
+        cargar_k(it + 1, e ^ 1);   // pasado ntiles: 0 bytes
         sk58_cerrar();
-        sk58_esperar3();
+        sk58_esperar1();
         __syncthreads();
         int c[2];
         qk(e, c);
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            const int ek = e * TK + warp * 8 + 2 * tig + j;
+            const int key = warp * 8 + 2 * tig + j;
+            const int ek = e * TK + key;
             const int skf = *reinterpret_cast<const short*>(sm + OFF_E + ek * 4);
             const int svb = *reinterpret_cast<const unsigned short*>(sm + OFF_E + ek * 4 + 2);
             const int ok = *reinterpret_cast<const int*>(sm + OFF_F + ek * 4);
-            m = max(m, sk58_z(c[j], skf, ok));
+            const int zv = sk58_z(c[j], skf, ok);
+            sz[(it * TK + key) * G + gid] = zv;
+            m = max(m, zv);
             xm = max(xm, max(svb >> 10, 1) & -ok);
         }
         __syncthreads();                    // nadie lee la etapa cuando se la vuelve a cargar
@@ -356,28 +357,25 @@ sk58_qsa_prefill(const signed char* Q,      // [T][8][256] int8, q rotada (de sk
     for (int i = 0; i < 4; ++i)
 #pragma unroll
         for (int e = 0; e < 4; ++e) oh[i][e] = om[i][e] = ol[i][e] = 0;
-    cargar_kv(0, 0);
+    cargar_v(0, 0);
     sk58_cerrar();
     for (int it = 0; it < ntiles; ++it) {
         const int e = it & 1;
-        cargar_kv(it + 1, e ^ 1);
+        cargar_v(it + 1, e ^ 1);
         sk58_cerrar();
         sk58_esperar1();
         __syncthreads();
-        int c[2];
-        qk(e, c);
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int key = warp * 8 + 2 * tig + j;
             const int ek = e * TK + key;
-            const int skf = *reinterpret_cast<const short*>(sm + OFF_E + ek * 4);
             const int svb = *reinterpret_cast<const unsigned short*>(sm + OFF_E + ek * 4 + 2);
             const int ok = *reinterpret_cast<const int*>(sm + OFF_F + ek * 4);
             const int ev = svb >> 10;
             const long long sig = ev ? (1024 | (svb & 1023)) : (svb & 1023);
             const int sh = min(xm - max(ev, 1) + 11, 63);
             const int lugar = (key & 48) | ((key & 3) << 2) | ((key >> 2) & 3);
-            const long long d = static_cast<long long>(m) - sk58_z(c[j], skf, ok);
+            const long long d = static_cast<long long>(m) - sz[(it * TK + key) * G + gid];
             const long long tq = (d * mq + 32768) >> 16;
             const int t = static_cast<int>(min(max(tq, 0ll), static_cast<long long>(TMAX)));
             const int n = t >> 8;

@@ -154,7 +154,7 @@ def test_shared_de_los_offsets():
     # WST de sk58: tres planos de TK y relleno; los pesos de 8 filas entran
     assert v58("WST") >= 3 * v58("TK")
     # dos bloques de sk58 por SM en SM86 (100 KB, 1 KB reservado por bloque)
-    assert 2 * (q4.SHARED_PREFILL + 1024) <= 100 * 1024
+    assert q4.SHARED_PREFILL <= 99 * 1024
 
 
 @toolkit

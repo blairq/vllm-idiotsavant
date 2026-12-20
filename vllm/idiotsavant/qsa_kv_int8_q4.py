@@ -56,7 +56,7 @@ CAUSAL_MAX = NIDX - 1
 """Hasta esta posicion el indexador elige todo lo anterior (VLLM_Q4_QSA_PREFILL_SK)."""
 NTB_CAUSAL = 4
 SHARED_CAUSAL = 79968
-SHARED_PREFILL = 46496
+SHARED_PREFILL = 95136
 BS_MAX_PREFILL = 4096
 NB_MAX_PREFILL = 1 << 19
 MARGEN_EK = 1 + 2.0**-6
