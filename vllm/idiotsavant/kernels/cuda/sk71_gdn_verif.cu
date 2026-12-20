@@ -327,11 +327,15 @@ sk71_gdn_verif(const unsigned short* __restrict__ qkvz, const unsigned short* __
     const int cqk = (t < KD) ? h * KD + t : OFF_K + h * KD + (t - KD);
     unsigned short* csqk = cs + (size_t)bloque * cs_seq + (size_t)cqk * cs_dim;
     const unsigned q0 = csqk[col[0] * cs_tok], q1 = csqk[col[1] * cs_tok], q2 = csqk[col[2] * cs_tok];
-    const uint2 wqk = *reinterpret_cast<const uint2*>(cw + 4 * cqk);
+    const uint2 wqk = __ldg(reinterpret_cast<const uint2*>(cw + 4 * cqk));
     const int cv = OFF_V + (2 * h + ((t & 31) >> 4)) * VD + RS * s + (t & 15);
     unsigned short* csv = cs + (size_t)bloque * cs_seq + (size_t)cv * cs_dim;
     unsigned v0 = 0, v1 = 0, v2 = 0;
-    if (t < 2 * RS) { v0 = csv[col[0] * cs_tok]; v1 = csv[col[1] * cs_tok]; v2 = csv[col[2] * cs_tok]; }
+    uint2 wv = make_uint2(0u, 0u);
+    if (t < 2 * RS) {
+        v0 = csv[col[0] * cs_tok]; v1 = csv[col[1] * cs_tok]; v2 = csv[col[2] * cs_tok];
+        wv = __ldg(reinterpret_cast<const uint2*>(cw + 4 * cv));
+    }
     for (int r = 0; r < T; ++r) {
         // ventana de r: x de hasta 3 ancestros (el mas cercano primero) y la raiz detras
         const int a1 = pp ? pp[r] : r - 1;
@@ -351,7 +355,7 @@ sk71_gdn_verif(const unsigned short* __restrict__ qkvz, const unsigned short* __
             const unsigned c2 = a1 >= 0 ? xa1[cv] : v2;
             const unsigned c1 = a1 >= 0 ? (a2 >= 0 ? xa2[cv] : v2) : v1;
             const unsigned c0 = a1 >= 0 ? (a2 >= 0 ? (a3 >= 0 ? xa3[cv] : v2) : v1) : v0;
-            VV[r][t] = conv_silu(*reinterpret_cast<const uint2*>(cw + 4 * cv), c0, c1, c2, xr[cv]);
+            VV[r][t] = conv_silu(wv, c0, c1, c2, xr[cv]);
         }
     }
     if (t < 2 * RS) {                            // el dueno escribe el estado de la conv de v
@@ -379,9 +383,9 @@ sk71_gdn_verif(const unsigned short* __restrict__ qkvz, const unsigned short* __
     if (t < 2 * T) {
         const int r = t >> 1, hl = t & 1, hv = 2 * h + hl;
         const unsigned short* fb = ba + (size_t)(bos + r) * sq;
-        const float g = __fmul_rn(nega[hv], softplus_det(__fadd_rn(bf(fb[NV + hv]), dtb[hv])));
+        const float g = __fmul_rn(__ldg(nega + hv), softplus_det(__fadd_rn(bf(__ldg(fb + NV + hv)), __ldg(dtb + hv))));
         EB[r][hl] = exp_det(g);
-        EB[r][2 + hl] = sigmoide_det(bf(fb[hv]));
+        EB[r][2 + hl] = sigmoide_det(bf(__ldg(fb + hv)));
     }
     __syncthreads();
 
@@ -460,7 +464,7 @@ sk71_gdn_verif(const unsigned short* __restrict__ qkvz, const unsigned short* __
         const float var = __fmul_rn(suma4(SQ[4 * hl], SQ[4 * hl + 1], SQ[4 * hl + 2], SQ[4 * hl + 3]), INV_VD);
         const float rstd = rsqrt_det(__fadd_rn(var, EPS));
         const unsigned short* xr = qkvz + (size_t)(bos + r) * sq;
-        const float yy = __fmul_rn(__fmul_rn(__fmul_rn(o, rstd), nw[rr]), sigmoide_det(bf(xr[OFF_Z + hv * VD + rr])));
+        const float yy = __fmul_rn(__fmul_rn(__fmul_rn(o, rstd), __ldg(nw + rr)), sigmoide_det(bf(__ldg(xr + OFF_Z + hv * VD + rr))));
         y[i] = (unsigned short)a_bf(yy);
         __syncthreads();
     }

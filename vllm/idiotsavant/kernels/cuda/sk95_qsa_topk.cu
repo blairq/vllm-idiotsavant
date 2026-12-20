@@ -152,9 +152,66 @@ sk95_qsa_topk(const unsigned* __restrict__ logits, const int* __restrict__ largo
         __syncthreads();
     }
 
-    // 2) salida en orden de indice
+    // 2) salida en orden de indice (vectorizado uint4 __ldg: 4 elem/hilo, 1 barrera por 1024 elem)
     int lleva_eq = 0, lleva_sal = 0;
-    for (int base = 0; base < n && lleva_sal < k; base += HILOS) {
+    if (n4 > 0) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(x);
+        const int nv = n4 >> 2;
+        for (int base = 0; base < nv && lleva_sal < k; base += HILOS) {
+            const int iv = base + tid;
+            unsigned eq_m = 0u, gt_m = 0u;
+            if (iv < nv) {
+                const uint4 v4 = __ldg(x4 + iv);
+                const unsigned vs[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const unsigned kv = clave(vs[e]);
+                    eq_m |= (unsigned)(kv == prefijo) << e;
+                    gt_m |= (unsigned)(kv > prefijo) << e;
+                }
+            }
+            const unsigned pack = ((unsigned)__popc(eq_m) << 16) | (unsigned)__popc(gt_m);
+            unsigned inc = pack;
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                const unsigned v = __shfl_up_sync(TODOS, inc, d);
+                if (lane >= d) inc += v;
+            }
+            if (lane == 31) suma_a[w] = (int)inc;
+            __syncthreads();
+            unsigned antes_w = 0u, tot_w = 0u;
+#pragma unroll
+            for (int j = 0; j < WARPS; ++j) {
+                const unsigned v = (unsigned)suma_a[j];
+                tot_w += v;
+                antes_w += j < w ? v : 0u;
+            }
+            if (tot_w != 0u) {
+                const unsigned antes_p = antes_w + (inc - pack);
+                const int eq_antes = (int)(antes_p >> 16);
+                const int gt_antes = (int)(antes_p & 0xffffu);
+                const int eq_ya = min(lleva_eq, resta);
+                int lugar = lleva_sal + gt_antes + (min(lleva_eq + eq_antes, resta) - eq_ya);
+                int eq_cur = lleva_eq + eq_antes;
+                if (eq_m | gt_m) {
+                    const int i0 = iv << 2;
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const bool is_eq = (eq_m >> e) & 1u;
+                        const bool entra = ((gt_m >> e) & 1u) || (is_eq && eq_cur < resta);
+                        if (is_eq) ++eq_cur;
+                        if (entra && lugar < k) out[lugar++] = i0 + e;
+                    }
+                }
+                const int tot_eq = (int)(tot_w >> 16);
+                const int tot_gt = (int)(tot_w & 0xffffu);
+                lleva_sal += tot_gt + (min(lleva_eq + tot_eq, resta) - eq_ya);
+                lleva_eq += tot_eq;
+            }
+            __syncthreads();
+        }
+    }
+    for (int base = n4; base < n && lleva_sal < k; base += HILOS) {
         const int i = base + tid;
         bool eq = false, gt = false;
         if (i < n) {
