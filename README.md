@@ -1,6 +1,8 @@
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="right"><b>EN</b> | <a href="README.es.md">ES</a></p>
 
+> **Updated 2026-12-20 (`c50b4aa23f`):** CUDA 13.5 sm_86 kernel optimization pass + `.cubin` disk cache (`340×` faster PTX assembly), fused kernels (`sk46_sig`, `sk58_sig`, `sk100_copia_cuenta`, `sk105_dflash_conv`, `sk106_arbol_aceptar`), greedy local-argmax without 4 MB PCIe all-gather, full drafter W8A16, and ~55% host RAM reduction (`~9.0 GiB` on 35B, `~10.4 GiB` on 27B). **Qwen4-35B:** `277.9 tok/s` prose (2k), `300.1 tok/s` code w/ `<think>` (2k), `482.9–497.8 tok/s` pure code, `8,756 / 8,742 tok/s` cold prefill (11k / 22k). **Qwen3.8-27B:** `238.1 tok/s` prose (2k), `217.5–244.2 tok/s` code, `2,514 / 2,548 tok/s` cold prefill (11k / 22k).
+
 <p align="center">
   <a href="https://huggingface.co/BlairQ/qwen3.8_27b_idiotSavant_sm_86">
     <img alt="Idiot Savant" src="https://huggingface.co/BlairQ/qwen3.8_27b_idiotSavant_sm_86/resolve/main/idiotsavant.png" width="300">
@@ -82,19 +84,21 @@ table (including vision, where it loses) and methodology in the
 
 ## Performance (2× RTX 3090, TP=2)
 
-Measured on 2× RTX 3090 (sm_86, PCIe, TP=2) with the current stack (`W4A8` Marlin, `int8_per_token_head` KV,
-**SageAttention `s8+f16`**, **140k Latin+Code draft vocab trim**, and **optimized DFlash2** with tree drafting
-and live adaptation — 2026-12-19):
+Measured on 2× RTX 3090 (sm_86, PCIe, TP=2, CUDA 13.5) with the current stack (`c50b4aa23f`: `W4A8` Marlin,
+`int8_per_token_head` KV, **SageAttention `s8+f16`**, **140k Latin+Code draft vocab trim**, **fused sm_86 PTX/cubin
+kernels**, **greedy local-argmax**, and **DFlash2** with tree drafting, `spec=7` and live adaptation — 2026-12-20):
 
 | Metric (English workloads, 1 request unless noted) | **Qwen3.8-27B** (`fp16`) | **Qwen4-35B-A3B** (`bf16`) |
 |---|---:|---:|
-| **TG — Code** (`t=0.0`, 512 output tok) | **241.0 tok/s** | **497.9 tok/s** |
-| **TG — Prose** (512 output tok) | **202.7 tok/s** (`t=1.0`) | **247.2 tok/s** (`t=0.0`) |
+| **TG — Prose** (`t=0.0`, 2,048 output tok) | **238.1 tok/s** (8.60 s) | **277.9 tok/s** (7.37 s) |
+| **TG — Code w/ `<think>`** (`t=0.0`, 2,048 output tok) | **217.5 tok/s** (9.42 s) | **300.1 tok/s** (6.82 s) |
+| **TG — Pure Code** (no `<think>`, 512–1,200 output tok) | **241.0–244.2 tok/s** | **482.9 tok/s** (`t=0.0`) / **497.8 tok/s** (`t=0.6`) |
 | **TG — 9k context** (`t=0.0`, 256 output tok) | **227.6 tok/s** | **367.4 tok/s** |
 | **TG — Multi-request aggregate** | — | **650.9 tok/s** (6 concurrent) |
-| **PP — 4k prompt** (warm JIT) | **2,103 tok/s** (2.01 s) | **7,282 tok/s** (0.58 s) |
-| **PP — 9k prompt** (warm JIT) | **2,862 tok/s** (3.19 s) | **8,094 tok/s** (1.13 s) |
-| **PP — 28k / 57k prompt** | **2,368 / 2,014 tok/s** | **8,191 / 7,781 tok/s** |
+| **PP — ~11k cold prompt** (`11,123 tok`, `max_tokens=1`) | **2,514 tok/s** (4.42 s) | **8,756 tok/s** (1.27 s) |
+| **PP — ~22k cold prompt** (`22,307 tok`, `max_tokens=1`) | **2,548 tok/s** (8.75 s) | **8,742 tok/s** (2.55 s) |
+| **PP — 57k prompt** | **2,014 tok/s** | **7,781 tok/s** |
+| **Total Host RAM (4 vLLM processes)** | **10.37 GiB** | **9.05 GiB** (−55% vs ~20 GiB) |
 | **8k needle-in-a-haystack recall** | **Exact** | **Exact** |
 | **KL vs BF16 base** (top-20, 16×4k) | **0.0178** (assistant tok) | **median 0.0102** / mean 0.1402 (chat vs pre-LoRA base, 89.2% top-1) |
 
@@ -123,10 +127,27 @@ Activated only when the checkpoint's `config.json` declares `residual_rotation` 
   channel outliers (`VLLM_SK18_ROTV=1` default on 27B `SK-18h`, cutting `V` int8 quantization error
   by **2.61×** with +0.03 µs/layer overhead and 0 spills; Qwen4-35B QSA rotates both K and V with H256).
 
-### Quantized kernels (PTX, sm_86)
+### Quantized kernels (PTX / cubin, sm_86)
 
-Compiled at runtime (`nvcc -ptx` → `ptxas` → `cuModuleLoadData`) and cached in
-`~/.cache/vllm/idiotsavant/ptx`. No torch or Triton fallback.
+Compiled at runtime (`nvcc -ptx` → `ptxas` → `cuModuleLoadData`) prioritizing CUDA 13.5 (`sm_86`) and
+cached atomically as `.ptx` + `.cubin` in `~/.cache/vllm/idiotsavant/ptx` (`340×` faster assembly on
+startup: `2.29 s → 7 ms`). No torch or Triton fallback.
+
+- **Bit-exact sm_86 kernel tuning & fusions** (full audit in
+  [`docs/idiotsavant/TABLERO_SM86_38_KERNELS.md`](docs/idiotsavant/TABLERO_SM86_38_KERNELS.md)):
+  - `sk56b_cabeza_i8` `L1::no_allocate` weight streaming (`+17.8%` at `T=8`), 1-bit sign bitmasks
+    (`SIGNOS_BITS=1`, `32×` less sign traffic across Hadamard kernels), `sk95_qsa_topk` vectorized
+    `uint4` 2-pass histogram + 1-barrier scan (`133.2 → 73.1 µs`, `+45.1%`, 40 regs), `sk58_qsa_prefill`
+    shared-memory `z` reuse (`+16.8%`) + fused `sk58_qsa_prefill_sig` (eliminating 8 MB/layer `tmp_out`
+    + `sk61bf` in long prefill);
+  - fused decode kernels: `sk46_qsa_partes_sig` (`sk46 + sk61bf`, `+14.7%`), `sk100_arbol_copia_cuenta`
+    (`+54.3%`), `sk43bfr_had_router` (`M=1`, `+9.8%`), `sk105_dflash_conv` (`bf16`/`fp16` grouped conv,
+    `17.21 → 1.76 µs`, `+89.8%`), `sk106_arbol_aceptar` (28 eager tree-accept ops → 1 warp, `153 → 38 µs`);
+  - `greedy_local_sample` on Qwen4-35B tree decode (local `argmax` per TP rank exchanging `128 B` instead
+    of `4 MB` over PCIe: `logits` `518 → 366 µs`, total step `9.80 → 9.39 ms`);
+  - full drafter Marlin W8A16 (`22` linears on 35B including `qkv_proj`/`o_proj`/`_fused_kv_weight`; all
+    `10` `[1280, 5120]` `kernel_projection` linears on 27B, `+97 µs/step` and `-65 MB` VRAM/card);
+  - `malloc_trim` after weight loading and CUDA graph capture (`~20 GiB → 9.05 GiB` host RAM on 35B).
 
 - **Marlin W4A8 with signed int16 group scales**: vLLM's int8-activation Marlin reads the group
   scales as unsigned, which breaks checkpoints with negative scales. This is a fixed Marlin built as
