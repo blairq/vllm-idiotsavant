@@ -19,7 +19,7 @@
 # options of the decided candidate and the drafter, and execs servir_q4.sh (one list of
 # options, shared with the project's test panel). Same settings as the orchestrator engine:
 # the candidate minus ple_vram (the n-gram table lives in pinned RAM), 450k context,
-# 6 concurrent requests, K=5 drafter, agent mode (qwen4 tool and reasoning parsers),
+# 6 concurrent requests, K=7 drafter, agent mode (qwen4 tool and reasoning parsers),
 # prefix caching and the int8 lm_head of cabeza/.
 #
 # The first start compiles torch.compile graphs and the PTX kernels with nvcc (several
