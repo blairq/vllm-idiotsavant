@@ -150,10 +150,10 @@ def validar(rc: dict, tp: int) -> Rotacion:
         raise ValueError(f"modo {rc.get('modo')!r}, no entrada_q4")
     if rc.get("version") != VERSION:
         raise ValueError(f"version {rc.get('version')!r}, se sabe servir {VERSION}")
-    if rc.get("tp") != TP or tp != TP:
+    if rc.get("tp") != TP or tp not in (1, TP):
         raise ValueError(
             f"el checkpoint parte o_proj/out_proj/down_proj para tp={rc.get('tp')} y "
-            f"se sirve con TP={tp}: este camino es TP={TP}"
+            f"se sirve con TP={tp}: este camino soporta TP=1 (emulado en 2 mitades) o TP={TP}"
         )
     if rc.get("hc") != "bf16":
         raise ValueError(f"hc={rc.get('hc')!r}: la HC int8 rotada no esta servida")
@@ -386,8 +386,17 @@ def silu_q8_cuda(gu: torch.Tensor, gscale: torch.Tensor):
 _FP32_REDUCE: list = []
 
 
-def gemm_int8(k, layer: nn.Module, q: torch.Tensor, esc: torch.Tensor):
-    """apply_gptq_marlin_linear con input_dtype=int8 sin su paso de cuantizar."""
+def gemm_int8_raw(
+    k,
+    layer: nn.Module,
+    q: torch.Tensor,
+    esc: torch.Tensor,
+    w_q: torch.Tensor,
+    w_s: torch.Tensor,
+    w_zp: torch.Tensor,
+    w_gidx: torch.Tensor,
+):
+    """apply_gptq_marlin_linear con input_dtype=int8 usando tensores de peso dados."""
     from vllm import _custom_ops as ops
     from vllm.model_executor.layers.quantization.utils import marlin_utils as mu
 
@@ -397,7 +406,6 @@ def gemm_int8(k, layer: nn.Module, q: torch.Tensor, esc: torch.Tensor):
         sig = inspect.signature(mu.apply_gptq_marlin_linear)
         _FP32_REDUCE.append(sig.parameters["use_fp32_reduce"].default)
     c = k.config
-    w_q, w_s, w_zp, w_gidx = k._get_weight_params(layer)
     padded_n, padded_k = mu.marlin_repacked_nk(w_q, c.weight_type.size_bits)
     m = q.shape[0]
     atom = mu.should_use_atomic_add_reduce(
@@ -427,6 +435,12 @@ def gemm_int8(k, layer: nn.Module, q: torch.Tensor, esc: torch.Tensor):
     return mu.marlin_unpad_output(out, c.partition_weight_shape[1], padded_n)
 
 
+def gemm_int8(k, layer: nn.Module, q: torch.Tensor, esc: torch.Tensor):
+    """apply_gptq_marlin_linear con input_dtype=int8 sin su paso de cuantizar."""
+    w_q, w_s, w_zp, w_gidx = k._get_weight_params(layer)
+    return gemm_int8_raw(k, layer, q, esc, w_q, w_s, w_zp, w_gidx)
+
+
 def _clase_a8():
     from vllm.model_executor.kernels.linear.mixed_precision.marlin import (
         MarlinLinearKernel,
@@ -444,6 +458,21 @@ def _clase_a8():
 
                 out = torch.ops.idiotsavant.q4_gemv_lineal(
                     x.reshape(-1, forma[-1]), clave
+                )
+                return out.reshape(*forma[:-1], out.shape[-1])
+            mitades = getattr(layer, "_q4a8_mitades", None)
+            if mitades is not None:
+                # TP=1 sobre checkpoint TP=2: emula los 2 shards K=2048 bit-a-bit.
+                (w_q0, w_s0, w_zp0), (w_q1, w_s1, w_zp1), w_gidx = mitades
+                x2 = x.reshape(-1, 2 * HS)
+                q0, e0 = torch.ops.idiotsavant.q4_a8_q8(
+                    x2[:, :HS].contiguous(), layer._q4a8_signos, layer.input_global_scale
+                )
+                q1, e1 = torch.ops.idiotsavant.q4_a8_q8(
+                    x2[:, HS:].contiguous(), layer._q4a8_signos, layer.input_global_scale
+                )
+                out = gemm_int8_raw(self, layer, q0, e0, w_q0, w_s0, w_zp0, w_gidx) + gemm_int8_raw(
+                    self, layer, q1, e1, w_q1, w_s1, w_zp1, w_gidx
                 )
                 return out.reshape(*forma[:-1], out.shape[-1])
             q, esc = torch.ops.idiotsavant.q4_a8_q8(
@@ -555,13 +584,29 @@ def instalar(modelo: nn.Module, rot: Rotacion) -> dict:
                 raise RuntimeError(f"[Q4 A8] {nombre}: tiene bias")
             if getattr(m, "input_global_scale", None) is None:
                 raise RuntimeError(f"[Q4 A8] {nombre}: sin input_global_scale")
-            if k.config.partition_weight_shape[0] != HS:
+            k_in = k.config.partition_weight_shape[0]
+            es_mitades = k_in == 2 * HS and FAMILIA[hoja] in FAMILIAS_PLACA
+            if k_in != HS and not es_mitades:
                 raise RuntimeError(
-                    f"[Q4 A8] {nombre}: entrada {k.config.partition_weight_shape[0]}"
+                    f"[Q4 A8] {nombre}: entrada {k_in}"
                 )
             dev = getattr(m, k.w_q_name).device
             sg = torch.from_numpy(rot.signos[FAMILIA[hoja]]).to(dev)
             m.register_buffer("_q4a8_signos", sg, persistent=False)
+            if es_mitades:
+                w_q, w_s, w_zp, w_gidx = k._get_weight_params(m)
+                hq = w_q.shape[0] // 2
+                hs = w_s.shape[0] // 2
+                if w_zp is not None and w_zp.numel() > 0:
+                    hz = w_zp.shape[0] // 2
+                    zp0, zp1 = w_zp[:hz].contiguous(), w_zp[hz:].contiguous()
+                else:
+                    zp0 = zp1 = w_zp
+                m._q4a8_mitades = (
+                    (w_q[:hq].contiguous(), w_s[:hs].contiguous(), zp0),
+                    (w_q[hq:].contiguous(), w_s[hs:].contiguous(), zp1),
+                    w_gidx,
+                )
             k.__class__ = clase
             cuenta[hoja] += 1
         elif isinstance(m, Qwen4ExpSparseMoeBlock) and "mtp" not in nombre:
@@ -649,7 +694,8 @@ def moe_nucleo(x, wr, marlin: dict, signos, g1, g2, sumar: bool = True) -> torch
     m = marlin
     w1, w2 = m["w1"], m["w2"]
     N = marlin_moe_intermediate_size(w1, w2)
-    assert N == BLOQUE_DOWN, N
+    tp1_mitades = N == 2 * BLOQUE_DOWN
+    assert N == BLOQUE_DOWN or tp1_mitades, N
     comun = dict(
         workspace=m["workspace"],
         sorted_token_ids=orden,
@@ -666,7 +712,7 @@ def moe_nucleo(x, wr, marlin: dict, signos, g1, g2, sumar: bool = True) -> torch
     # [Q4 MOE ENTERO] 1 a 16 filas por SK-94 (suma entera, una conversion por salida)
     from vllm.idiotsavant import moe_entero_q4
 
-    entero = T <= moe_entero_q4.FILAS_MAX and moe_entero_q4.activo()
+    entero = (not tp1_mitades) and T <= moe_entero_q4.FILAS_MAX and moe_entero_q4.activo()
     c1 = torch.empty((T * SLOTS, 2 * N), dtype=x.dtype, device=x.device)
     if entero:
         moe_entero_q4.expertos_cuda(
@@ -694,34 +740,65 @@ def moe_nucleo(x, wr, marlin: dict, signos, g1, g2, sumar: bool = True) -> torch
         )
     if volcar:  # filas = token * 9 + slot: por token, los 9 slots juntos
         _volcado.registrar(vcapa, "moe_c1", c1.view(T, -1))
-    q2, e2 = silu_q8_cuda(c1, g2)
-    if volcar:
-        _volcado.registrar(vcapa, "moe_q2", q2.view(T, -1))
-        _volcado.registrar(vcapa, "moe_e2", e2.view(T, -1))
-    c3 = torch.empty((T * SLOTS, HS), dtype=x.dtype, device=x.device)
-    if entero:
-        moe_entero_q4.expertos_cuda(
-            "down", q2, e2, w2, m["w2_scale"], orden, eids, npp, c3, pesos
+    if tp1_mitades:
+        # TP=1 sobre checkpoint TP=2: gate0+up0 y gate1+up1 en 2 mitades de BLOQUE_DOWN=256.
+        if "_tp1_w2" not in m:
+            hw = w2.shape[1] // 2
+            ws2 = m["w2_scale"]
+            hs2 = ws2.shape[1] // 2
+            m["_tp1_w2"] = (
+                w2[:, :hw, :].contiguous(),
+                ws2[:, :hs2, :].contiguous(),
+                w2[:, hw:, :].contiguous(),
+                ws2[:, hs2:, :].contiguous(),
+            )
+        w2_0, ws2_0, w2_1, ws2_1 = m["_tp1_w2"]
+        gu0 = torch.cat([c1[:, :BLOQUE_DOWN], c1[:, N : N + BLOQUE_DOWN]], dim=1)
+        gu1 = torch.cat([c1[:, BLOQUE_DOWN:N], c1[:, N + BLOQUE_DOWN :]], dim=1)
+        q2_0, e2_0 = silu_q8_cuda(gu0, g2)
+        q2_1, e2_1 = silu_q8_cuda(gu1, g2)
+        c3_0 = torch.empty((T * SLOTS, HS), dtype=x.dtype, device=x.device)
+        c3_1 = torch.empty((T * SLOTS, HS), dtype=x.dtype, device=x.device)
+        c3_0 = ops.moe_wna16_marlin_gemm(
+            q2_0, c3_0, w2_0, m["bias2"], ws2_0, e2_0, m["global_scale2"],
+            m["w2_zeros"], m["g_idx2"], m["sort_indices2"],
+            top_k=1, mul_topk_weights=True, size_m=T * SLOTS, size_n=HS, size_k=BLOQUE_DOWN, **comun,
         )
+        c3_1 = ops.moe_wna16_marlin_gemm(
+            q2_1, c3_1, w2_1, m["bias2"], ws2_1, e2_1, m["global_scale2"],
+            m["w2_zeros"], m["g_idx2"], m["sort_indices2"],
+            top_k=1, mul_topk_weights=True, size_m=T * SLOTS, size_n=HS, size_k=BLOQUE_DOWN, **comun,
+        )
+        c3 = c3_0 + c3_1
     else:
-        c3 = ops.moe_wna16_marlin_gemm(
-            q2,
-            c3,
-            w2,
-            m["bias2"],
-            m["w2_scale"],
-            e2,
-            m["global_scale2"],
-            m["w2_zeros"],
-            m["g_idx2"],
-            m["sort_indices2"],
-            top_k=1,
-            mul_topk_weights=True,
-            size_m=T * SLOTS,
-            size_n=HS,
-            size_k=N,
-            **comun,
-        )
+        q2, e2 = silu_q8_cuda(c1, g2)
+        if volcar:
+            _volcado.registrar(vcapa, "moe_q2", q2.view(T, -1))
+            _volcado.registrar(vcapa, "moe_e2", e2.view(T, -1))
+        c3 = torch.empty((T * SLOTS, HS), dtype=x.dtype, device=x.device)
+        if entero:
+            moe_entero_q4.expertos_cuda(
+                "down", q2, e2, w2, m["w2_scale"], orden, eids, npp, c3, pesos
+            )
+        else:
+            c3 = ops.moe_wna16_marlin_gemm(
+                q2,
+                c3,
+                w2,
+                m["bias2"],
+                m["w2_scale"],
+                e2,
+                m["global_scale2"],
+                m["w2_zeros"],
+                m["g_idx2"],
+                m["sort_indices2"],
+                top_k=1,
+                mul_topk_weights=True,
+                size_m=T * SLOTS,
+                size_n=HS,
+                size_k=N,
+                **comun,
+            )
     if volcar:
         _volcado.registrar(vcapa, "moe_c3", c3.view(T, -1))
     if not sumar:
