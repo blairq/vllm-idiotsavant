@@ -6,7 +6,12 @@ AQUI = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(AQUI, "src")
 BUILD = sys.argv[1] if len(sys.argv) > 1 else os.path.join(AQUI, "build")
 os.makedirs(BUILD, exist_ok=True)
-os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "8.6")
+if not os.environ.get("TORCH_CUDA_ARCH_LIST"):
+    if torch.cuda.is_available():
+        _maj, _min = torch.cuda.get_device_capability(0)
+        os.environ["TORCH_CUDA_ARCH_LIST"] = f"{_maj}.{_min}"
+    else:
+        os.environ["TORCH_CUDA_ARCH_LIST"] = "8.6"
 t0 = time.time()
 gen = os.path.join(BUILD, "gen"); os.makedirs(gen, exist_ok=True)
 # el generador escribe al lado de si mismo: copiar las fuentes a gen/

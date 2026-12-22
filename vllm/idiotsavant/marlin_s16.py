@@ -66,6 +66,19 @@ def _huella() -> str:
     return h.hexdigest()[:16]
 
 
+def _detect_cuda_arch_list() -> str:
+    env_arch = os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()
+    if env_arch:
+        return env_arch
+    try:
+        if torch.cuda.is_available():
+            maj, mn = torch.cuda.get_device_capability(0)
+            return f"{maj}.{mn}"
+    except Exception:
+        pass
+    return "8.6"
+
+
 def construir() -> str:
     """Compila la extension si no esta, o si el fuente cambio. Devuelve la ruta de la .so.
 
@@ -91,7 +104,8 @@ def construir() -> str:
         so = None
     if so:
         return so
-    env = dict(os.environ, TORCH_CUDA_ARCH_LIST="8.6")
+    arch_list = _detect_cuda_arch_list()
+    env = dict(os.environ, TORCH_CUDA_ARCH_LIST=arch_list)
     r = subprocess.run([sys.executable, os.path.join(_SRC, "build.py"), BUILD], env=env,
                        capture_output=True, text=True)
     so = _so()

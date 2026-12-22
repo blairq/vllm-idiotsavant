@@ -33,7 +33,20 @@ import threading
 
 import torch
 
-ARCH = 86
+def _detect_arch() -> int:
+    env_a = os.environ.get("VLLM_IDIOTSAVANT_ARCH", "").strip()
+    if env_a.isdigit():
+        return int(env_a)
+    try:
+        if torch.cuda.is_available():
+            maj, mn = torch.cuda.get_device_capability(0)
+            return maj * 10 + mn
+    except Exception:
+        pass
+    return 86
+
+
+ARCH = _detect_arch()
 LINEINFO = os.environ.get("VLLM_IDIOTSAVANT_PTX_LINEINFO", "") == "1"
 _ATRIB_MAX_SHARED = 8
 _lock = threading.RLock()
